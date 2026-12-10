@@ -1,0 +1,13 @@
+[package]
+name = "relay-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared Rust logic for RelayDesk: SQLite persistence, crash recovery, and read queries"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
