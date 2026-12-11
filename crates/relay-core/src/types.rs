@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One unified group chat thread (DATABASE.md §3.3, `threads`).
 #[derive(Debug, Clone, Serialize)]
@@ -17,6 +17,7 @@ pub struct Worker {
     pub alias: String,
     pub display_name: String,
     pub driver_id: String,
+    pub partition_dir: String,
     pub network_mode: String,
     pub status: String,
     pub is_enabled: bool,
@@ -31,4 +32,58 @@ pub struct SiteDriver {
     pub default_url: String,
     pub stability_ms: i64,
     pub is_builtin: bool,
+}
+
+/// A site driver with its full DOM selector set (DESIGN.md §3.3).
+/// Used by the prompt injector and the completion observer.
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteDriverDetail {
+    pub id: String,
+    pub name: String,
+    pub default_url: String,
+    pub input_selector: String,
+    pub submit_selector: Option<String>,
+    pub message_selector: String,
+    pub generating_indicator_selector: Option<String>,
+    pub stability_ms: i64,
+    pub is_builtin: bool,
+}
+
+/// One chat message (DATABASE.md §3.3, `messages`).
+/// `extracted_urls` is the parsed `extracted_urls_json` array.
+#[derive(Debug, Clone, Serialize)]
+pub struct Message {
+    pub id: String,
+    pub thread_id: String,
+    pub direction: String,
+    pub sender_alias: String,
+    pub target_directive: Option<String>,
+    pub content_text: String,
+    pub extracted_urls: Vec<ExtractedUrl>,
+    pub status: String,
+    pub error_reason: Option<String>,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+/// One extracted link (DATABASE.md §3.3, `extracted_urls_json` entries).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedUrl {
+    pub url: String,
+    pub domain: String,
+}
+
+/// One persistent FIFO queue row (DATABASE.md §3.3, `worker_queue`).
+/// `alias` is filled by `list_queue` for display; it is not a column.
+#[derive(Debug, Clone, Serialize)]
+pub struct QueueItem {
+    pub id: String,
+    pub message_id: String,
+    pub account_id: String,
+    pub prompt_text: String,
+    pub status: String,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub alias: Option<String>,
 }
