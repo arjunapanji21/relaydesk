@@ -1,14 +1,21 @@
 # RelayClient Android debug build (M5).
 #
-# FIRST-RUN DRAFT — this workflow has never run on a runner. Treat its
-# first run as a verification step, not a proven build. It builds the
-# Android debug APK only (no release signing, no iOS — iOS needs a
+# Builds the Android debug APK only (no release signing, no iOS — iOS needs a
 # macOS runner with Xcode, add it after Android is green).
 #
 # Why `android init` runs here: the `src-tauri/gen/android` project is
 # NOT committed (it cannot be generated on the dev VM — no Android
-# SDK), so CI generates it. `cargo tauri android init` is
+# SDK), so CI generates it. `npx tauri android init` is
 # non-interactive when the defaults are accepted.
+#
+# Setup notes (proven by the KasirHPP android.yml, green since run #30):
+# - setup-android@v3 defaults `packages` to the obsolete `tools` package,
+#   which Google removed from the SDK repository — the step then fails
+#   with "Failed to find package 'tools'" (mobile run #5, 2026-12-11).
+#   `packages: ''` turns that install off; the next step installs
+#   exactly what the build targets.
+# - Tauri's Android template builds the "universal" variant, so the
+#   debug APK lands in apk/universal/debug/, NOT apk/debug/.
 name: Build RelayClient (Android)
 
 on:
@@ -25,6 +32,7 @@ on:
       - "apps/relayclient/**"
       - "crates/relay-core/**"
       - "packages/shared/**"
+  workflow_dispatch:
 
 jobs:
   android-debug:
@@ -40,13 +48,20 @@ jobs:
           cache-dependency-path: apps/relayclient/package-lock.json
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+
+      - name: Install Android SDK packages + NDK 27
+        run: |
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973" --sdk_root="$ANDROID_HOME"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -65,16 +80,16 @@ jobs:
         working-directory: apps/relayclient
         run: |
           if [ ! -d src-tauri/gen/android ]; then
-            cargo tauri android init
+            npx tauri android init
           fi
 
       - name: Build debug APK
         working-directory: apps/relayclient
-        run: cargo tauri android build --debug
+        run: npx tauri android build --debug
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: relayclient-debug-apk
-          path: apps/relayclient/src-tauri/gen/android/app/build/outputs/apk/debug/*.apk
+          path: apps/relayclient/src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk
           if-no-files-found: error
