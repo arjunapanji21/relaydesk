@@ -4,12 +4,19 @@
 // child webview positioned over this drawer (worker_host.rs); the drawer
 // itself never pretends to be the provider page, and it never asks for
 // provider credentials — sign-in happens natively inside the webview.
-import { useState } from "react";
-import { Eye, EyeOff, Moon, Power, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Crosshair, Eye, EyeOff, Moon, Power, X } from "lucide-react";
 import {
   closeAccountView,
   openAccountView,
+  pickerSkip,
+  pickerStatus,
+  savePickerSelectors,
   setWorkerStatus,
+  startPicker,
+  stopPicker,
+  type CustomSelectors,
+  type PickerStatus,
   type QueueItem,
   type SiteDriver,
   type Worker,
@@ -28,6 +35,83 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [viewOpen, setViewOpen] = useState(false);
+  // M5 visual element picker (DESIGN.md §3.5): click provider-page
+  // elements to record custom selectors. Needs the account view open.
+  const [picker, setPicker] = useState<PickerStatus | null>(null);
+  const [pickerBusy, setPickerBusy] = useState(false);
+  const [pickerNotice, setPickerNotice] = useState<string | null>(null);
+  const [savedSelectors, setSavedSelectors] = useState<CustomSelectors | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    pickerStatus(worker.id)
+      .then((s) => {
+        if (cancelled) return;
+        setPicker(s);
+        setSavedSelectors(s.saved);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [worker.id]);
+
+  // While a session is active, poll for picks (the overlay reports
+  // each click through the worker-scoped command).
+  useEffect(() => {
+    if (!picker?.active) return;
+    const timer = window.setInterval(() => {
+      pickerStatus(worker.id)
+        .then((s) => {
+          setPicker(s);
+          setSavedSelectors(s.saved);
+        })
+        .catch(() => undefined);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [picker?.active, worker.id]);
+
+  async function pickerRun(fn: () => Promise<PickerStatus | CustomSelectors | void>) {
+    setPickerBusy(true);
+    setPickerNotice(null);
+    try {
+      const result = await fn();
+      if (result && typeof result === "object" && "active" in result) {
+        setPicker(result as PickerStatus);
+        setSavedSelectors((result as PickerStatus).saved);
+      }
+    } catch (e: unknown) {
+      setPickerNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPickerBusy(false);
+    }
+  }
+
+  const startCalibration = () =>
+    pickerRun(async () => {
+      const s = await startPicker(worker.id);
+      setPickerNotice("Picker active — click the highlighted element in the provider page.");
+      return s;
+    });
+
+  const skipStep = () => pickerRun(() => pickerSkip(worker.id));
+
+  const stopCalibration = () =>
+    pickerRun(async () => {
+      await stopPicker(worker.id);
+      const s = await pickerStatus(worker.id);
+      setPickerNotice("Calibration stopped without saving.");
+      return s;
+    });
+
+  const saveCalibration = () =>
+    pickerRun(async () => {
+      const saved = await savePickerSelectors(worker.id);
+      setSavedSelectors(saved);
+      setPickerNotice("Custom selectors saved for this worker.");
+      const s = await pickerStatus(worker.id);
+      return s;
+    });
 
   const driver = drivers.find((d) => d.id === worker.driver_id);
   const workerQueue = queue.filter(
@@ -173,6 +257,92 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
             {notice}
           </p>
         )}
+
+        {/* M5 visual element picker (DESIGN.md §3.5) */}
+        <div className="mt-5 rounded-lg border border-border-subtle p-3">
+          <div className="flex items-center gap-2">
+            <Crosshair size={15} strokeWidth={1.5} />
+            <h3 className="text-[13px] font-semibold">Calibrate selectors</h3>
+          </div>
+          <p className="mt-1.5 text-[13px] leading-relaxed text-text-secondary">
+            Click the provider page&apos;s chat input, send button, streaming
+            indicator, and reply bubble to record custom selectors for this
+            worker — no code editing. Requires the account view open.
+          </p>
+          {picker?.active && picker.current_label && (
+            <p className="mt-2 rounded-lg bg-accent/10 px-3 py-2 text-[13px] text-accent">
+              Now pick: {picker.current_label}
+              {picker.current_skippable ? " (optional — you can skip it)" : ""}
+            </p>
+          )}
+          {picker && picker.picked.length > 0 && (
+            <dl className="mt-2 space-y-1 text-[13px]">
+              {picker.picked.map((p) => (
+                <div key={p.step} className="flex justify-between gap-3">
+                  <dt className="text-text-secondary">{p.label}</dt>
+                  <dd className="font-mono text-[12.5px]">{p.selector}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {pickerNotice && (
+            <p className="mt-2 text-[13px] text-text-secondary">{pickerNotice}</p>
+          )}
+          <div className="mt-3 flex flex-wrap gap-2">
+            {!picker?.active ? (
+              <button
+                type="button"
+                disabled={pickerBusy || !viewOpen}
+                onClick={startCalibration}
+                className="rounded-lg bg-accent px-3 py-1.5 text-[13px] font-medium text-white disabled:opacity-50"
+              >
+                Start calibration
+              </button>
+            ) : (
+              <>
+                {picker.current_skippable && (
+                  <button
+                    type="button"
+                    disabled={pickerBusy}
+                    onClick={skipStep}
+                    className="rounded-lg border border-border-subtle px-3 py-1.5 text-[13px] hover:bg-elevated disabled:opacity-50"
+                  >
+                    Skip this step
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={pickerBusy || !picker.is_complete}
+                  onClick={saveCalibration}
+                  className="rounded-lg bg-accent px-3 py-1.5 text-[13px] font-medium text-white disabled:opacity-50"
+                >
+                  Save selectors
+                </button>
+                <button
+                  type="button"
+                  disabled={pickerBusy}
+                  onClick={stopCalibration}
+                  className="rounded-lg border border-border-subtle px-3 py-1.5 text-[13px] hover:bg-elevated disabled:opacity-50"
+                >
+                  Stop without saving
+                </button>
+              </>
+            )}
+          </div>
+          {!viewOpen && (
+            <p className="mt-2 text-[12px] text-text-secondary">
+              Open the account view first — the picker needs the live provider page.
+            </p>
+          )}
+          {savedSelectors && (
+            <p className="mt-2 text-[12px] text-text-secondary">
+              Saved selectors: input{" "}
+              <span className="font-mono">{savedSelectors.input_selector}</span>
+              {", reply "}
+              <span className="font-mono">{savedSelectors.message_selector}</span>
+            </p>
+          )}
+        </div>
 
         <p className="mt-4 text-[13px] leading-relaxed text-text-secondary">
           Sign in inside the provider page that opens on the right, with your own account.
