@@ -29,6 +29,13 @@ pub fn partition_dir(account_id: &str) -> String {
 /// (DESIGN.md §2.4.) Only runs for tunnel workers in the app; the script
 /// itself is driver-independent.
 pub fn init_script() -> String {
+    init_script_tunnel()
+}
+
+/// Tunnel-mode guard (DESIGN.md §2.4): timezone/locale alignment,
+/// WebRTC leak suppression, US geolocation lock, heavy-media blocking.
+/// Used for `tunnel` workers and Smart-mode browser tabs.
+pub fn init_script_tunnel() -> String {
     r#"(function () {
   // Timezone & locale alignment (America/New_York, en-US).
   var tz = "America/New_York";
@@ -49,6 +56,24 @@ pub fn init_script() -> String {
   try {
     Object.defineProperty(window.navigator, "language", { get: function () { return "en-US"; } });
     Object.defineProperty(window.navigator, "languages", { get: function () { return ["en-US", "en"]; } });
+  } catch (e) {}
+  // US geolocation lock (DESIGN.md §2.4): report New York coordinates
+  // instead of the host's real location.
+  try {
+    if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition = function (success) {
+        if (success) success({
+          coords: {
+            latitude: 40.7128, longitude: -74.0060, accuracy: 100,
+            altitude: null, altitudeAccuracy: null, heading: null, speed: null
+          },
+          timestamp: Date.now()
+        });
+      };
+      navigator.geolocation.watchPosition = function (success) {
+        return navigator.geolocation.getCurrentPosition(success);
+      };
+    }
   } catch (e) {}
   // WebRTC IP leak suppression: drop host ICE candidates.
   try {
@@ -87,6 +112,65 @@ pub fn init_script() -> String {
     };
     HTMLMediaElement.prototype.play = function () { return Promise.resolve(); };
     HTMLMediaElement.prototype.load = function () {};
+  } catch (e) {}
+})();
+"#
+    .to_string()
+}
+
+/// Direct-mode guard (DESIGN.md §2.1): a `direct` worker keeps the host
+/// OS timezone, locale, geolocation and WebRTC behaviour — no identity
+/// overrides. Only the heavy-media blocker is available, and only when
+/// the account opts in (`block_heavy_media = 1`, the default).
+pub fn init_script_direct(block_heavy_media: bool) -> String {
+    if !block_heavy_media {
+        return String::new();
+    }
+    r#"(function () {
+  // Direct mode keeps host timezone/locale/WebRTC (DESIGN.md §2.1).
+  // Only the heavy-media auto-buffer blocker is applied.
+  var MEDIA_RE = /\.(mp4|webm|m3u8|mpd)(\?|#|$)/i;
+  try {
+    var origFetch = window.fetch;
+    window.fetch = function (input) {
+      var u = typeof input === "string" ? input : (input && input.url) || "";
+      if (MEDIA_RE.test(u)) return Promise.reject(new Error("RelayDesk: media blocked"));
+      return origFetch.apply(this, arguments);
+    };
+    HTMLMediaElement.prototype.play = function () { return Promise.resolve(); };
+    HTMLMediaElement.prototype.load = function () {};
+  } catch (e) {}
+})();
+"#
+    .to_string()
+}
+
+/// Smart-mode guard (DESIGN.md §2.1, M4): a Smart Auto-Bypass tab keeps
+/// the host OS timezone, locale and geolocation — the Smart proxy, not
+/// the webview, decides tunnel vs direct per domain — but WebRTC host
+/// candidates are suppressed so a matched (tunneled) domain cannot leak
+/// the local IP over UDP. No media blocker: Smart tabs are a general
+/// browser, not a tunnel-quota surface.
+pub fn init_script_smart() -> String {
+    r#"(function () {
+  // Smart mode keeps host timezone/locale (DESIGN.md §2.1).
+  // Only WebRTC host-candidate suppression is applied.
+  try {
+    var OrigRTC = window.RTCPeerConnection;
+    if (OrigRTC) {
+      window.RTCPeerConnection = function (cfg) {
+        cfg = cfg || {};
+        cfg.iceTransportPolicy = "relay";
+        var pc = new OrigRTC(cfg);
+        var origAdd = pc.addIceCandidate.bind(pc);
+        pc.addIceCandidate = function (c) {
+          if (c && c.candidate && c.candidate.indexOf("typ host") !== -1) return Promise.resolve();
+          return origAdd(c);
+        };
+        return pc;
+      };
+      window.RTCPeerConnection.prototype = OrigRTC.prototype;
+    }
   } catch (e) {}
 })();
 "#
@@ -222,6 +306,20 @@ mod tests {
         assert!(s.contains("mp4"));
         assert!(s.contains("webm"));
         assert!(s.contains("m3u8"));
+        // M3: the tunnel guard also locks geolocation to New York
+        // (DESIGN.md §2.4).
+        assert!(s.contains("40.7128"));
+        assert!(s.contains("-74.0060"));
+        assert!(s.contains("getCurrentPosition"));
+    }
+
+    #[test]
+    fn init_script_direct_keeps_host_identity() {
+        let s = init_script_direct(true);
+        assert!(!s.contains("America/New_York"), "direct workers keep host timezone (DESIGN.md §2.1)");
+        assert!(!s.contains("RTCPeerConnection"));
+        assert!(s.contains("mp4"), "media blocker is still available in direct mode");
+        assert_eq!(init_script_direct(false), "", "opted-out direct workers get no script");
     }
 
     #[test]

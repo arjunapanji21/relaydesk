@@ -20,7 +20,10 @@ use crate::util::{new_id, now_ms};
 
 /// Insert the outbound user message and one `pending` queue row per target
 /// account, atomically. Returns the new message id and the queue ids in
-/// target order.
+/// target order. `source_device_id` is the paired RelayClient device the
+/// message came from (M4 bridge `chat.send`); `None` for desktop
+/// submissions. It is a foreign key into `paired_devices`, so callers
+/// must only pass ids that exist.
 pub fn enqueue_dispatch(
     conn: &mut Connection,
     thread_id: &str,
@@ -28,15 +31,16 @@ pub fn enqueue_dispatch(
     directive: &str,
     prompt: &str,
     target_account_ids: &[String],
+    source_device_id: Option<&str>,
 ) -> Result<(String, Vec<String>)> {
     let tx = conn.transaction()?;
     let now = now_ms();
     let message_id = new_id("msg");
     tx.execute(
         "INSERT INTO messages (id, thread_id, direction, sender_alias, target_directive, \
-         content_text, extracted_urls_json, status, created_at) \
-         VALUES (?1, ?2, 'outbound_user', 'user', ?3, ?4, '[]', 'queued', ?5)",
-        params![message_id, thread_id, directive, raw_text, now],
+         content_text, extracted_urls_json, status, source_device_id, created_at) \
+         VALUES (?1, ?2, 'outbound_user', 'user', ?3, ?4, '[]', 'queued', ?5, ?6)",
+        params![message_id, thread_id, directive, raw_text, source_device_id, now],
     )?;
     let mut queue_ids = Vec::with_capacity(target_account_ids.len());
     for account_id in target_account_ids {
@@ -282,6 +286,7 @@ mod tests {
             "@all",
             "hello",
             &["acc-1".to_string(), "acc-2".to_string()],
+            None,
         )
         .unwrap();
         assert_eq!(qids.len(), 2);
@@ -311,6 +316,7 @@ mod tests {
             "@claude_1",
             "first",
             &["acc-1".to_string()],
+            None,
         )
         .unwrap();
         let (_, _) = enqueue_dispatch(
@@ -320,6 +326,7 @@ mod tests {
             "@claude_1",
             "second",
             &["acc-1".to_string()],
+            None,
         )
         .unwrap();
         let first = pop_next_pending(&conn, "acc-1").unwrap().unwrap();
@@ -348,6 +355,7 @@ mod tests {
             "@muse_us1",
             "hi",
             &["acc-1".to_string()],
+            None,
         )
         .unwrap();
         let item = pop_next_pending(&conn, "acc-1").unwrap().unwrap();
@@ -392,6 +400,7 @@ mod tests {
             "@claude_1",
             "hi",
             &["acc-1".to_string()],
+            None,
         )
         .unwrap();
         let item = pop_next_pending(&conn, "acc-1").unwrap().unwrap();
@@ -414,10 +423,12 @@ mod tests {
         add_worker(&conn, "acc-1", "claude_1");
         let _ = enqueue_dispatch(
             &mut conn, "thread-general", "@claude_1 a", "@claude_1", "a", &["acc-1".to_string()],
+        None,
         )
         .unwrap();
         let _ = enqueue_dispatch(
             &mut conn, "thread-general", "@claude_1 b", "@claude_1", "b", &["acc-1".to_string()],
+        None,
         )
         .unwrap();
         let rows = list_queue(&conn).unwrap();

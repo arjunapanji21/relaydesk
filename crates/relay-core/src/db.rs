@@ -7,6 +7,10 @@ use crate::types::{ExtractedUrl, Message, SiteDriver, SiteDriverDetail, Thread, 
 /// Nothing in it is invented here; it lives in `migrations/001_init.sql`.
 const MIGRATION_001: &str = include_str!("../../../migrations/001_init.sql");
 
+/// M3: `migrations/002_tunnel_secret_state.sql` — records whether a
+/// tunnel profile has a stored secret (`secret_state`).
+const MIGRATION_002: &str = include_str!("../../../migrations/002_tunnel_secret_state.sql");
+
 /// Open (creating if needed) the RelayDesk database with the DATABASE.md
 /// §1.3 pragmas: WAL journal, synchronous NORMAL, foreign keys on.
 pub fn open_db(path: &std::path::Path) -> Result<Connection> {
@@ -29,10 +33,17 @@ pub fn open_db(path: &std::path::Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Apply `migrations/001_init.sql`. Idempotent: every statement uses
-/// `CREATE TABLE IF NOT EXISTS` / `INSERT OR IGNORE`.
+/// Apply `migrations/001_init.sql` and `002_tunnel_secret_state.sql`.
+/// Idempotent: 001 uses `CREATE TABLE IF NOT EXISTS` / `INSERT OR
+/// IGNORE`; 002 is applied once, tracked by `PRAGMA user_version`.
 pub fn apply_migrations(conn: &Connection) -> Result<()> {
-    conn.execute_batch(MIGRATION_001)
+    conn.execute_batch(MIGRATION_001)?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 2 {
+        conn.execute_batch(MIGRATION_002)?;
+        conn.execute_batch("PRAGMA user_version = 2")?;
+    }
+    Ok(())
 }
 
 /// Crash recovery (DATABASE.md §7): a previous run that died mid-task must
@@ -300,6 +311,46 @@ mod tests {
         apply_migrations(&conn).unwrap();
         assert_eq!(count_rows(&conn, "site_drivers").unwrap(), 6);
         assert_eq!(count_rows(&conn, "app_settings").unwrap(), 4);
+    }
+
+    #[test]
+    fn migration_002_adds_secret_state_default_missing() {
+        let (_dir, conn) = test_db();
+        apply_migrations(&conn).unwrap();
+        // user_version tracks the 002 application (idempotent re-run
+        // must not re-run the ALTER TABLE).
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let state: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='tunnel_profiles'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(state.contains("secret_state"));
+        // A profile inserted without a secret defaults to 'missing'.
+        conn.execute(
+            "INSERT INTO tunnel_profiles (id, name, protocol, encrypted_config_blob, encryption_nonce, local_socks_port, created_at, updated_at) \
+             VALUES ('tp-1', 'US WireGuard', 'wireguard', x'00', x'00', 25344, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let secret_state: String = conn
+            .query_row(
+                "SELECT secret_state FROM tunnel_profiles WHERE id = 'tp-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(secret_state, "missing");
+        apply_migrations(&conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 2, "re-running migrations must not re-apply 002");
     }
 
     #[test]

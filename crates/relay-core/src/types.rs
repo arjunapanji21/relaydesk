@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 /// One unified group chat thread (DATABASE.md §3.3, `threads`).
-#[derive(Debug, Clone, Serialize)]
+/// Deserialisable as well as serialisable: the bridge `sync.snapshot`
+/// (DESIGN.md §4.3) round-trips threads through the same type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
     pub title: String,
@@ -51,7 +53,10 @@ pub struct SiteDriverDetail {
 
 /// One chat message (DATABASE.md §3.3, `messages`).
 /// `extracted_urls` is the parsed `extracted_urls_json` array.
-#[derive(Debug, Clone, Serialize)]
+/// Deserialisable as well as serialisable: the bridge `sync.snapshot`
+/// and `chat.message` events (DESIGN.md §4.3) round-trip messages
+/// through the same type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
     pub thread_id: String,
