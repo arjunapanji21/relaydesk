@@ -1,4 +1,4 @@
-// RelayDesk M2 shell — DESIGN.md §5.4 layout geometry.
+// RelayDesk M2 + M3 shell — DESIGN.md §5.4 layout geometry.
 // 56px left rail, 260px collapsible sidebar, flex workspace.
 // Emoji-free; Lucide icons at 1.5px stroke. Light/dark with system default.
 // M2 scope: @mention dispatch with real routing (router + persistent FIFO
@@ -7,12 +7,23 @@
 // onboarding. Dispatch executes only when the target worker's account view
 // is open and signed in; otherwise prompts stay queued and the UI says so
 // plainly — no demo replies, no demo accounts.
+// M4 scope: built-in multi-tab browser (per-tab network pill, Bypass
+// Domain, isolated partitions) and the Axum bridge on 127.0.0.1:47821
+// with QR pairing, Devices view, and per-command ACL narrowing (the
+// worker capability now grants exactly allow-worker-report-result to
+// worker-* webviews on the five provider origins). No RelayClient
+// exists yet (M5), so pairing can only be exercised with a test client.
+// M5 scope: global keyboard shortcuts (DESIGN.md §5.6) + command
+// palette + shortcuts list, opt-in LAN bridge bind (Pairing view),
+// visual element picker (Account Drawer), and RelayClient itself in
+// apps/relayclient/.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
   ExternalLink,
   Globe,
+  Keyboard,
   MessageSquare,
   Moon,
   Network,
@@ -33,16 +44,23 @@ import {
   listQueue,
   listSiteDrivers,
   listThreads,
+  listTunnelProfiles,
   listWorkers,
   type Health,
   type Message,
   type QueueItem,
   type SiteDriver,
   type Thread,
+  type TunnelProfile,
   type Worker,
 } from "./lib/api";
 import AccountDrawer from "./components/AccountDrawer";
+import BrowserView from "./components/BrowserView";
+import CommandPalette, { type PaletteAction } from "./components/CommandPalette";
+import PairingView from "./components/PairingView";
+import ShortcutsModal from "./components/ShortcutsModal";
 import StatusPill from "./components/StatusPill";
+import TunnelView from "./components/TunnelView";
 import { SkeletonBlock, SkeletonRow } from "./components/Skeleton";
 
 type View = "chat" | "browser" | "tunnel" | "pairing" | "settings";
@@ -108,8 +126,81 @@ export default function App() {
   const [addAlias, setAddAlias] = useState("");
   const [addName, setAddName] = useState("");
   const [addDriver, setAddDriver] = useState("claude");
+  const [addNetworkMode, setAddNetworkMode] = useState("direct");
+  const [addProfileId, setAddProfileId] = useState("");
+  const [tunnelProfiles, setTunnelProfiles] = useState<TunnelProfile[]>([]);
   const [addError, setAddError] = useState<string | null>(null);
   const composerRef = useRef<HTMLInputElement>(null);
+  // M5 keyboard shortcuts (DESIGN.md §5.6): global key handler below.
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  // Global shortcuts (DESIGN.md §5.6). Ignored while the user types
+  // in an input/select/textarea, except Esc (which always closes
+  // overlays) and the palette toggle. "/" focuses the composer from
+  // anywhere in the chat view; "?" opens the shortcuts list.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      const typing =
+        target != null &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (e.key === "Escape") {
+        setPaletteOpen(false);
+        setShortcutsOpen(false);
+        setDrawerWorkerId(null);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((o) => !o);
+        return;
+      }
+      if (typing) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) {
+        if (e.key === "1") setView("chat");
+        else if (e.key === "2") setView("browser");
+        else if (e.key === "3") setView("tunnel");
+        else if (e.key === "4") setView("pairing");
+        return;
+      }
+      if (e.key === "/") {
+        e.preventDefault();
+        setView("chat");
+        composerRef.current?.focus();
+      } else if (e.key === "?") {
+        e.preventDefault();
+        setShortcutsOpen(true);
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const paletteActions: PaletteAction[] = useMemo(
+    () => [
+      { id: "chat", label: "Go to Relay Chat", hint: "Ctrl/⌘ 1", run: () => setView("chat") },
+      { id: "browser", label: "Go to Built-in Browser", hint: "Ctrl/⌘ 2", run: () => setView("browser") },
+      { id: "tunnel", label: "Go to Tunnel Manager", hint: "Ctrl/⌘ 3", run: () => setView("tunnel") },
+      { id: "pairing", label: "Go to Mobile Pairing", hint: "Ctrl/⌘ 4", run: () => setView("pairing") },
+      { id: "settings", label: "Go to Settings", hint: "", run: () => setView("settings") },
+      {
+        id: "composer",
+        label: "Focus the chat composer",
+        hint: "/",
+        run: () => {
+          setView("chat");
+          window.setTimeout(() => composerRef.current?.focus(), 0);
+        },
+      },
+      { id: "shortcuts", label: "Show keyboard shortcuts", hint: "?", run: () => setShortcutsOpen(true) },
+      { id: "theme", label: "Cycle theme (system / light / dark)", hint: "", run: cycle },
+    ],
+    [cycle],
+  );
 
   const refresh = useCallback(async () => {
     const [w, m, q] = await Promise.all([
@@ -154,6 +245,14 @@ export default function App() {
     return () => clearInterval(timer);
   }, [loading, refresh]);
 
+  // Load tunnel profiles when the Add Account form opens (M3).
+  useEffect(() => {
+    if (!addOpen) return;
+    listTunnelProfiles()
+      .then(setTunnelProfiles)
+      .catch(() => setTunnelProfiles([]));
+  }, [addOpen]);
+
   const activeThreadTitle = useMemo(
     () => threads.find((t) => t.id === activeThread)?.title ?? "Relay Chat",
     [threads, activeThread],
@@ -190,7 +289,15 @@ export default function App() {
     try {
       const result = await dispatch(activeThread, text);
       setComposer("");
-      if (result.targets.every((t) => t.execution === "awaiting_webview")) {
+      const blocked = result.targets.filter((t) =>
+        t.execution.startsWith("blocked_"),
+      );
+      if (blocked.length > 0) {
+        const reasons = blocked
+          .map((t) => `@${t.alias}: ${t.execution.replace("blocked_", "")}`)
+          .join("; ");
+        setSendInfo(`Blocked — ${reasons}. Fix the tunnel, then send again.`);
+      } else if (result.targets.every((t) => t.execution === "awaiting_webview")) {
         setSendInfo(
           "Queued — open the account view and sign in so the worker can run it.",
         );
@@ -214,10 +321,14 @@ export default function App() {
         alias: addAlias,
         displayName: addName,
         driverId: addDriver,
-        networkMode: "direct",
+        networkMode: addNetworkMode,
+        tunnelProfileId:
+          addNetworkMode === "tunnel" ? addProfileId || null : null,
       });
       setAddAlias("");
       setAddName("");
+      setAddNetworkMode("direct");
+      setAddProfileId("");
       setAddOpen(false);
       await refresh();
     } catch (e: unknown) {
@@ -423,8 +534,39 @@ export default function App() {
                     </option>
                   ))}
                 </select>
+                <div className="flex gap-2">
+                  <select
+                    value={addNetworkMode}
+                    onChange={(e) => setAddNetworkMode(e.target.value)}
+                    aria-label="Network mode"
+                    className="flex-1 rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 text-[13px] outline-none"
+                  >
+                    <option value="direct">Direct</option>
+                    <option value="tunnel">US Tunnel</option>
+                  </select>
+                  {addNetworkMode === "tunnel" && (
+                    <select
+                      value={addProfileId}
+                      onChange={(e) => setAddProfileId(e.target.value)}
+                      aria-label="Tunnel profile"
+                      className="flex-1 rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 text-[13px] outline-none"
+                    >
+                      <option value="">Pick a tunnel profile</option>
+                      {tunnelProfiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                          {p.secret_state === "missing" ? " (no secret)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
                 <p className="text-[12px] text-text-secondary">
-                  Network: Direct. US Tunnel arrives in M3.
+                  {addNetworkMode === "tunnel"
+                    ? tunnelProfiles.length === 0
+                      ? "No tunnel profiles yet — create one in the Tunnel view first."
+                      : "Tunnel workers need a connected tunnel before they can dispatch."
+                    : "Network: Direct. US Tunnel workers route through a tunnel profile."}
                 </p>
                 {addError && (
                   <p className="text-[13px] text-status-rose">{addError}</p>
@@ -675,19 +817,47 @@ export default function App() {
               )}
             </div>
           </>
+        ) : view === "browser" ? (
+          <BrowserView />
+        ) : view === "pairing" ? (
+          <PairingView />
+        ) : view === "tunnel" ? (
+          <TunnelView />
         ) : (
-          <div className="flex flex-1 items-center justify-center px-6">
-            <div className="max-w-md rounded-lg border border-border-subtle bg-surface p-6 text-center">
-              <p className="text-[18px] font-semibold">
-                {RAIL_ITEMS.find((i) => i.id === view)?.label ?? "Settings"}
-              </p>
-              <p className="mt-2 text-[13px] text-text-secondary">
-                This view is not part of M1 or M2. It is delivered in{" "}
-                {view === "settings"
-                  ? "a later milestone"
-                  : RAIL_ITEMS.find((i) => i.id === view)?.milestone}
-                . M2 covers workers, @mention dispatch, and the account drawer.
-              </p>
+          <div className="flex flex-1 items-start justify-center overflow-y-auto px-6 py-8">
+            <div className="w-full max-w-md space-y-4">
+              <div className="rounded-lg border border-border-subtle bg-surface p-6">
+                <p className="text-[18px] font-semibold">Settings</p>
+                <dl className="mt-3 space-y-2 text-[13px]">
+                  <div className="flex justify-between gap-4">
+                    <dt className="text-text-secondary">Version</dt>
+                    <dd className="font-mono text-[12.5px]">
+                      RelayDesk {health?.version ?? "0.1.0"}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <dt className="text-text-secondary">Database</dt>
+                    <dd className="font-mono text-[12.5px]">{health?.db_path ?? "—"}</dd>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <dt className="text-text-secondary">Theme</dt>
+                    <dd>{mode}</dd>
+                  </div>
+                </dl>
+                <button
+                  type="button"
+                  onClick={() => setShortcutsOpen(true)}
+                  className="mt-4 flex items-center gap-2 rounded-lg border border-border-subtle px-3 py-2 text-[13px] hover:bg-elevated"
+                >
+                  <Keyboard size={15} strokeWidth={1.5} />
+                  Keyboard shortcuts
+                </button>
+                <p className="mt-3 text-[13px] leading-relaxed text-text-secondary">
+                  Press Ctrl/⌘ K anywhere for the command palette, or ? for
+                  the shortcuts list. Bridge, tunnel, and account settings
+                  live in their own views on the rail.
+                </p>
+              </div>
             </div>
           </div>
         )}
@@ -701,6 +871,11 @@ export default function App() {
             onChanged={refresh}
           />
         )}
+
+        {paletteOpen && (
+          <CommandPalette actions={paletteActions} onClose={() => setPaletteOpen(false)} />
+        )}
+        {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
       </main>
     </div>
   );
