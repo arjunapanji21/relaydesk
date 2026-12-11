@@ -345,6 +345,606 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the add_bypass_domain_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-add-bypass-domain-cmd",
+          "markdownDescription": "Enables the add_bypass_domain_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the app_health command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-app-health",
+          "markdownDescription": "Enables the app_health command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the bridge_bind_settings_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-bridge-bind-settings-cmd",
+          "markdownDescription": "Enables the bridge_bind_settings_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the bridge_status_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-bridge-status-cmd",
+          "markdownDescription": "Enables the bridge_status_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the browser_tab_nav_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-browser-tab-nav-cmd",
+          "markdownDescription": "Enables the browser_tab_nav_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the close_account_view_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-close-account-view-cmd",
+          "markdownDescription": "Enables the close_account_view_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the close_browser_tab_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-close-browser-tab-cmd",
+          "markdownDescription": "Enables the close_browser_tab_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the create_account_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-account-cmd",
+          "markdownDescription": "Enables the create_account_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the create_browser_tab_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-browser-tab-cmd",
+          "markdownDescription": "Enables the create_browser_tab_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the create_tunnel_profile_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-tunnel-profile-cmd",
+          "markdownDescription": "Enables the create_tunnel_profile_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the delete_tunnel_profile_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-tunnel-profile-cmd",
+          "markdownDescription": "Enables the delete_tunnel_profile_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the dispatch_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-dispatch-cmd",
+          "markdownDescription": "Enables the dispatch_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the generate_pairing_code_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-generate-pairing-code-cmd",
+          "markdownDescription": "Enables the generate_pairing_code_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the geo_guard_status_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-geo-guard-status-cmd",
+          "markdownDescription": "Enables the geo_guard_status_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_custom_selectors_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-custom-selectors-cmd",
+          "markdownDescription": "Enables the get_custom_selectors_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the hide_browser_tabs_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-hide-browser-tabs-cmd",
+          "markdownDescription": "Enables the hide_browser_tabs_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the layout_browser_viewport_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-layout-browser-viewport-cmd",
+          "markdownDescription": "Enables the layout_browser_viewport_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_browser_tabs_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-browser-tabs-cmd",
+          "markdownDescription": "Enables the list_browser_tabs_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_bypass_domains_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-bypass-domains-cmd",
+          "markdownDescription": "Enables the list_bypass_domains_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_messages_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-messages-cmd",
+          "markdownDescription": "Enables the list_messages_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_paired_devices_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-paired-devices-cmd",
+          "markdownDescription": "Enables the list_paired_devices_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_queue_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-queue-cmd",
+          "markdownDescription": "Enables the list_queue_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_site_drivers_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-site-drivers-cmd",
+          "markdownDescription": "Enables the list_site_drivers_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_threads_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-threads-cmd",
+          "markdownDescription": "Enables the list_threads_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_tunnel_profiles_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-tunnel-profiles-cmd",
+          "markdownDescription": "Enables the list_tunnel_profiles_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_worker_routing_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-worker-routing-cmd",
+          "markdownDescription": "Enables the list_worker_routing_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_workers_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-workers-cmd",
+          "markdownDescription": "Enables the list_workers_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the navigate_browser_tab_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-navigate-browser-tab-cmd",
+          "markdownDescription": "Enables the navigate_browser_tab_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_account_view_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-account-view-cmd",
+          "markdownDescription": "Enables the open_account_view_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_browser_tab_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-browser-tab-cmd",
+          "markdownDescription": "Enables the open_browser_tab_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the picker_element_picked command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-picker-element-picked",
+          "markdownDescription": "Enables the picker_element_picked command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the picker_skip_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-picker-skip-cmd",
+          "markdownDescription": "Enables the picker_skip_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the picker_status_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-picker-status-cmd",
+          "markdownDescription": "Enables the picker_status_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_bypass_domain_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-bypass-domain-cmd",
+          "markdownDescription": "Enables the remove_bypass_domain_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the reset_kill_switch_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-reset-kill-switch-cmd",
+          "markdownDescription": "Enables the reset_kill_switch_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the revoke_device_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-revoke-device-cmd",
+          "markdownDescription": "Enables the revoke_device_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_picker_selectors_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-picker-selectors-cmd",
+          "markdownDescription": "Enables the save_picker_selectors_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_bridge_bind_mode_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-bridge-bind-mode-cmd",
+          "markdownDescription": "Enables the set_bridge_bind_mode_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_browser_tab_active_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-browser-tab-active-cmd",
+          "markdownDescription": "Enables the set_browser_tab_active_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_browser_tab_mode_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-browser-tab-mode-cmd",
+          "markdownDescription": "Enables the set_browser_tab_mode_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_default_tunnel_profile_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-default-tunnel-profile-cmd",
+          "markdownDescription": "Enables the set_default_tunnel_profile_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_worker_routing_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-worker-routing-cmd",
+          "markdownDescription": "Enables the set_worker_routing_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_worker_status_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-worker-status-cmd",
+          "markdownDescription": "Enables the set_worker_status_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the start_picker_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-start-picker-cmd",
+          "markdownDescription": "Enables the start_picker_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the start_tunnel_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-start-tunnel-cmd",
+          "markdownDescription": "Enables the start_tunnel_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the stop_picker_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stop-picker-cmd",
+          "markdownDescription": "Enables the stop_picker_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the stop_tunnel_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stop-tunnel-cmd",
+          "markdownDescription": "Enables the stop_tunnel_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the trip_kill_switch_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-trip-kill-switch-cmd",
+          "markdownDescription": "Enables the trip_kill_switch_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the tunnel_status_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-tunnel-status-cmd",
+          "markdownDescription": "Enables the tunnel_status_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the worker_report_result command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-worker-report-result",
+          "markdownDescription": "Enables the worker_report_result command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the add_bypass_domain_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-add-bypass-domain-cmd",
+          "markdownDescription": "Denies the add_bypass_domain_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the app_health command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-app-health",
+          "markdownDescription": "Denies the app_health command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the bridge_bind_settings_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-bridge-bind-settings-cmd",
+          "markdownDescription": "Denies the bridge_bind_settings_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the bridge_status_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-bridge-status-cmd",
+          "markdownDescription": "Denies the bridge_status_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the browser_tab_nav_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-browser-tab-nav-cmd",
+          "markdownDescription": "Denies the browser_tab_nav_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the close_account_view_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-close-account-view-cmd",
+          "markdownDescription": "Denies the close_account_view_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the close_browser_tab_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-close-browser-tab-cmd",
+          "markdownDescription": "Denies the close_browser_tab_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the create_account_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-account-cmd",
+          "markdownDescription": "Denies the create_account_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the create_browser_tab_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-browser-tab-cmd",
+          "markdownDescription": "Denies the create_browser_tab_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the create_tunnel_profile_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-tunnel-profile-cmd",
+          "markdownDescription": "Denies the create_tunnel_profile_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the delete_tunnel_profile_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-tunnel-profile-cmd",
+          "markdownDescription": "Denies the delete_tunnel_profile_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the dispatch_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-dispatch-cmd",
+          "markdownDescription": "Denies the dispatch_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the generate_pairing_code_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-generate-pairing-code-cmd",
+          "markdownDescription": "Denies the generate_pairing_code_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the geo_guard_status_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-geo-guard-status-cmd",
+          "markdownDescription": "Denies the geo_guard_status_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_custom_selectors_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-custom-selectors-cmd",
+          "markdownDescription": "Denies the get_custom_selectors_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the hide_browser_tabs_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-hide-browser-tabs-cmd",
+          "markdownDescription": "Denies the hide_browser_tabs_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the layout_browser_viewport_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-layout-browser-viewport-cmd",
+          "markdownDescription": "Denies the layout_browser_viewport_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_browser_tabs_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-browser-tabs-cmd",
+          "markdownDescription": "Denies the list_browser_tabs_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_bypass_domains_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-bypass-domains-cmd",
+          "markdownDescription": "Denies the list_bypass_domains_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_messages_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-messages-cmd",
+          "markdownDescription": "Denies the list_messages_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_paired_devices_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-paired-devices-cmd",
+          "markdownDescription": "Denies the list_paired_devices_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_queue_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-queue-cmd",
+          "markdownDescription": "Denies the list_queue_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_site_drivers_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-site-drivers-cmd",
+          "markdownDescription": "Denies the list_site_drivers_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_threads_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-threads-cmd",
+          "markdownDescription": "Denies the list_threads_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_tunnel_profiles_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-tunnel-profiles-cmd",
+          "markdownDescription": "Denies the list_tunnel_profiles_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_worker_routing_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-worker-routing-cmd",
+          "markdownDescription": "Denies the list_worker_routing_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_workers_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-workers-cmd",
+          "markdownDescription": "Denies the list_workers_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the navigate_browser_tab_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-navigate-browser-tab-cmd",
+          "markdownDescription": "Denies the navigate_browser_tab_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_account_view_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-account-view-cmd",
+          "markdownDescription": "Denies the open_account_view_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_browser_tab_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-browser-tab-cmd",
+          "markdownDescription": "Denies the open_browser_tab_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the picker_element_picked command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-picker-element-picked",
+          "markdownDescription": "Denies the picker_element_picked command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the picker_skip_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-picker-skip-cmd",
+          "markdownDescription": "Denies the picker_skip_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the picker_status_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-picker-status-cmd",
+          "markdownDescription": "Denies the picker_status_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_bypass_domain_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-bypass-domain-cmd",
+          "markdownDescription": "Denies the remove_bypass_domain_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the reset_kill_switch_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-reset-kill-switch-cmd",
+          "markdownDescription": "Denies the reset_kill_switch_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the revoke_device_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-revoke-device-cmd",
+          "markdownDescription": "Denies the revoke_device_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_picker_selectors_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-picker-selectors-cmd",
+          "markdownDescription": "Denies the save_picker_selectors_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_bridge_bind_mode_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-bridge-bind-mode-cmd",
+          "markdownDescription": "Denies the set_bridge_bind_mode_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_browser_tab_active_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-browser-tab-active-cmd",
+          "markdownDescription": "Denies the set_browser_tab_active_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_browser_tab_mode_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-browser-tab-mode-cmd",
+          "markdownDescription": "Denies the set_browser_tab_mode_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_default_tunnel_profile_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-default-tunnel-profile-cmd",
+          "markdownDescription": "Denies the set_default_tunnel_profile_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_worker_routing_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-worker-routing-cmd",
+          "markdownDescription": "Denies the set_worker_routing_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_worker_status_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-worker-status-cmd",
+          "markdownDescription": "Denies the set_worker_status_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the start_picker_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-start-picker-cmd",
+          "markdownDescription": "Denies the start_picker_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the start_tunnel_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-start-tunnel-cmd",
+          "markdownDescription": "Denies the start_tunnel_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stop_picker_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stop-picker-cmd",
+          "markdownDescription": "Denies the stop_picker_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stop_tunnel_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stop-tunnel-cmd",
+          "markdownDescription": "Denies the stop_tunnel_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the trip_kill_switch_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-trip-kill-switch-cmd",
+          "markdownDescription": "Denies the trip_kill_switch_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the tunnel_status_cmd command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-tunnel-status-cmd",
+          "markdownDescription": "Denies the tunnel_status_cmd command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the worker_report_result command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-worker-report-result",
+          "markdownDescription": "Denies the worker_report_result command without any pre-configured scope."
+        },
+        {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
           "type": "string",
           "const": "core:default",
