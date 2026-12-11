@@ -1,0 +1,269 @@
+//! Worker webview support (DESIGN.md §2.1, §2.4, §3.4).
+//!
+//! Pure builders for the JavaScript a worker webview runs — no Tauri
+//! dependency here, so the scripts are unit-testable as strings. The
+//! Tauri side (`apps/relaydesk/src-tauri/src/worker_host.rs`) is the only
+//! place that creates the actual `WebviewBuilder` and calls `.eval()`.
+//!
+//! Three scripts:
+//! * `init_script` — pre-load guard (DESIGN.md §2.4): timezone/locale
+//!   alignment, WebRTC leak suppression, heavy-media auto-buffer blocking.
+//! * `inject_script` — prompt injection (DESIGN.md §3.4 step 1): focus the
+//!   driver input, insert plain text via native input events, submit.
+//! * `observer_script` — completion polling (DESIGN.md §3.4 steps 2–3):
+//!   every 500 ms it reads the streaming indicator, the latest assistant
+//!   message text, and its anchor hrefs, and posts one observation to Rust
+//!   via the `worker_report_result` command. Rust's `CompletionTracker`
+//!   decides when the reply is complete.
+
+use crate::types::SiteDriverDetail;
+
+/// Partition directory for one worker account (DESIGN.md §2.1).
+/// `partitions/agent_<id>` — cookies, localStorage, IndexedDB and cache
+/// live here, isolated per account.
+pub fn partition_dir(account_id: &str) -> String {
+    format!("partitions/agent_{account_id}")
+}
+
+/// Pre-load guard injected before any document script runs.
+/// (DESIGN.md §2.4.) Only runs for tunnel workers in the app; the script
+/// itself is driver-independent.
+pub fn init_script() -> String {
+    r#"(function () {
+  // Timezone & locale alignment (America/New_York, en-US).
+  var tz = "America/New_York";
+  try {
+    var origResolved = Intl.DateTimeFormat.prototype.resolvedOptions;
+    Intl.DateTimeFormat.prototype.resolvedOptions = function () {
+      var o = origResolved.call(this);
+      o.timeZone = tz;
+      o.locale = "en-US";
+      return o;
+    };
+  } catch (e) {}
+  // EST (UTC-5) in winter months, EDT (UTC-4) in summer months.
+  Date.prototype.getTimezoneOffset = function () {
+    var m = this.getMonth();
+    return (m >= 3 && m <= 9) ? 240 : 300;
+  };
+  try {
+    Object.defineProperty(window.navigator, "language", { get: function () { return "en-US"; } });
+    Object.defineProperty(window.navigator, "languages", { get: function () { return ["en-US", "en"]; } });
+  } catch (e) {}
+  // WebRTC IP leak suppression: drop host ICE candidates.
+  try {
+    var OrigRTC = window.RTCPeerConnection;
+    if (OrigRTC) {
+      window.RTCPeerConnection = function (cfg) {
+        cfg = cfg || {};
+        cfg.iceTransportPolicy = "relay";
+        var pc = new OrigRTC(cfg);
+        var origAdd = pc.addIceCandidate.bind(pc);
+        pc.addIceCandidate = function (c) {
+          if (c && c.candidate && c.candidate.indexOf("typ host") !== -1) return Promise.resolve();
+          return origAdd(c);
+        };
+        return pc;
+      };
+      window.RTCPeerConnection.prototype = OrigRTC.prototype;
+    }
+  } catch (e) {}
+  // Heavy-media auto-buffer blocker: abort .mp4/.webm/.m3u8/.mpd loads
+  // so tunneled workers never burn tunnel quota on video previews.
+  var MEDIA_RE = /\.(mp4|webm|m3u8|mpd)(\?|#|$)/i;
+  try {
+    var origFetch = window.fetch;
+    window.fetch = function (input) {
+      var u = typeof input === "string" ? input : (input && input.url) || "";
+      if (MEDIA_RE.test(u)) return Promise.reject(new Error("RelayDesk: media blocked"));
+      return origFetch.apply(this, arguments);
+    };
+    var origOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      if (typeof url === "string" && MEDIA_RE.test(url)) {
+        throw new Error("RelayDesk: media blocked");
+      }
+      return origOpen.apply(this, arguments);
+    };
+    HTMLMediaElement.prototype.play = function () { return Promise.resolve(); };
+    HTMLMediaElement.prototype.load = function () {};
+  } catch (e) {}
+})();
+"#
+    .to_string()
+}
+
+/// Build the prompt-injection script for one driver + prompt
+/// (DESIGN.md §3.4 step 1). The prompt and selectors are JSON-escaped so
+/// quotes and newlines in user text cannot break out of the script.
+pub fn inject_script(driver: &SiteDriverDetail, prompt: &str) -> String {
+    let input_sel = serde_json::to_string(&driver.input_selector).unwrap_or_default();
+    let prompt_json = serde_json::to_string(prompt).unwrap_or_default();
+    let submit = match &driver.submit_selector {
+        Some(sel) => {
+            let sel_json = serde_json::to_string(sel).unwrap_or_default();
+            format!(
+                "var btn = document.querySelector({sel_json}); \
+                 if (btn) {{ btn.click(); }} else {{ sendEnter(); }}"
+            )
+        }
+        None => "sendEnter();".to_string(),
+    };
+    format!(
+        r#"(function () {{
+  var input = document.querySelector({input_sel});
+  if (!input) return "input-not-found";
+  input.focus();
+  var text = {prompt_json};
+  try {{
+    document.execCommand("insertText", false, text);
+  }} catch (e) {{
+    input.value = text;
+  }}
+  input.dispatchEvent(new InputEvent("input", {{ bubbles: true, data: text }}));
+  function sendEnter() {{
+    input.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", bubbles: true, cancelable: true }}));
+    input.dispatchEvent(new KeyboardEvent("keypress", {{ key: "Enter", code: "Enter", bubbles: true, cancelable: true }}));
+  }}
+  {submit}
+  return "injected";
+}})();
+"#,
+        input_sel = input_sel,
+        prompt_json = prompt_json,
+        submit = submit
+    )
+}
+
+/// Build the completion observer script for one worker run
+/// (DESIGN.md §3.4 steps 2–3). Polls every 500 ms and posts one
+/// observation per poll to the `worker_report_result` command; Rust's
+/// `CompletionTracker` decides completion. The observer stops itself
+/// once Rust reports the reply complete (the command answers
+/// `{ completed: true }`).
+pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &str) -> String {
+    let msg_sel = serde_json::to_string(&driver.message_selector).unwrap_or_default();
+    let gen_sel = match &driver.generating_indicator_selector {
+        Some(sel) => serde_json::to_string(sel).unwrap_or_default(),
+        None => "null".to_string(),
+    };
+    let account_json = serde_json::to_string(account_id).unwrap_or_default();
+    let queue_json = serde_json::to_string(queue_id).unwrap_or_default();
+    format!(
+        r#"(function () {{
+  var messageSelector = {msg_sel};
+  var generatingSelector = {gen_sel};
+  var accountId = {account_json};
+  var queueId = {queue_json};
+  var timer = setInterval(function () {{
+    var generating = generatingSelector
+      ? !!document.querySelector(generatingSelector)
+      : false;
+    var nodes = document.querySelectorAll(messageSelector);
+    var last = nodes.length ? nodes[nodes.length - 1] : null;
+    var text = last ? (last.innerText || "") : "";
+    var hrefs = [];
+    if (last) {{
+      last.querySelectorAll("a[href]").forEach(function (a) {{
+        if (a.href) hrefs.push(a.href);
+      }});
+    }}
+    if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
+      window.__TAURI_INTERNALS__.invoke("worker_report_result", {{
+        account_id: accountId,
+        queue_id: queueId,
+        generating: generating,
+        text: text,
+        hrefs: hrefs
+      }}).then(function (res) {{
+        if (res && res.completed) clearInterval(timer);
+      }}).catch(function () {{}});
+    }}
+  }}, 500);
+}})();
+"#,
+        msg_sel = msg_sel,
+        gen_sel = gen_sel,
+        account_json = account_json,
+        queue_json = queue_json
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn driver() -> SiteDriverDetail {
+        SiteDriverDetail {
+            id: "chatgpt".to_string(),
+            name: "ChatGPT".to_string(),
+            default_url: "https://chatgpt.com/".to_string(),
+            input_selector: "#prompt-textarea".to_string(),
+            submit_selector: Some("button[data-testid=\"send-button\"]".to_string()),
+            message_selector: "[data-message-author-role=\"assistant\"]".to_string(),
+            generating_indicator_selector: Some("button[data-testid=\"stop-button\"]".to_string()),
+            stability_ms: 2000,
+            is_builtin: true,
+        }
+    }
+
+    #[test]
+    fn partition_dir_is_per_account() {
+        assert_eq!(partition_dir("acc-1"), "partitions/agent_acc-1");
+        assert_ne!(partition_dir("acc-1"), partition_dir("acc-2"));
+    }
+
+    #[test]
+    fn init_script_covers_guard_rules() {
+        let s = init_script();
+        assert!(s.contains("America/New_York"));
+        assert!(s.contains("en-US"));
+        assert!(s.contains("RTCPeerConnection"));
+        assert!(s.contains("mp4"));
+        assert!(s.contains("webm"));
+        assert!(s.contains("m3u8"));
+    }
+
+    #[test]
+    fn inject_script_escapes_prompt_and_selectors() {
+        let d = driver();
+        let s = inject_script(&d, "say \"hi\"\nnew line");
+        assert!(s.contains("#prompt-textarea"));
+        assert!(s.contains("send-button"));
+        // JSON-escaped: no raw newline or unescaped quote inside the literal.
+        assert!(s.contains("say \\\"hi\\\"\\nnew line"));
+        assert!(s.contains("execCommand"));
+        assert!(s.contains("InputEvent"));
+    }
+
+    #[test]
+    fn inject_script_falls_back_to_enter_without_submit_selector() {
+        let mut d = driver();
+        d.submit_selector = None;
+        let s = inject_script(&d, "hello");
+        assert!(s.contains("sendEnter"));
+        assert!(!s.contains("btn.click"));
+    }
+
+    #[test]
+    fn observer_script_polls_and_posts_observations() {
+        let d = driver();
+        let s = observer_script(&d, "acc-1", "q-1");
+        assert!(s.contains("setInterval"));
+        assert!(s.contains(", 500)"));
+        assert!(s.contains("data-message-author-role"));
+        assert!(s.contains("stop-button"));
+        assert!(s.contains("worker_report_result"));
+        assert!(s.contains("acc-1"));
+        assert!(s.contains("q-1"));
+        assert!(s.contains("clearInterval"));
+    }
+
+    #[test]
+    fn observer_script_handles_driver_without_indicator() {
+        let mut d = driver();
+        d.generating_indicator_selector = None;
+        let s = observer_script(&d, "acc-1", "q-1");
+        assert!(s.contains("generatingSelector = null"));
+    }
+}
