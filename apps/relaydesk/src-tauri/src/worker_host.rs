@@ -5,10 +5,17 @@
 //! right overlay). Requires the `unstable` Tauri feature
 //! (multi-webview), per DESIGN.md §1.3.
 //!
+//! M3 routing (DESIGN.md §2.1 isolation matrix):
+//! * Direct workers keep host timezone/locale/WebRTC and get only the
+//!   media blocker (when opted in) — `init_script_direct`.
+//! * Tunnel workers get the full guard (`init_script_tunnel`: US
+//!   timezone/locale, geolocation lock, WebRTC suppression, media
+//!   blocker) and a `socks5://127.0.0.1:<port>` proxy URL pointing at
+//!   the live wireproxy sidecar. A tunnel worker whose tunnel is not
+//!   connected cannot open — `open_account_view` refuses rather than
+//!   silently loading the provider over Direct.
+//!
 //! Honest limits, enforced here rather than papered over:
-//! * Tunnel-mode workers cannot open yet — tunnel routing is M3, and
-//!   opening one over Direct would silently use the wrong network.
-//!   `open_account_view` returns an error for them instead.
 //! * The webview loads the provider's real login page. Sign-in happens
 //!   natively inside it (the user types their own credentials); RelayDesk
 //!   never sees or stores provider passwords. Nothing here fakes a login.
@@ -19,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use relay_core::{init_script, inject_script, observer_script, partition_dir, SiteDriverDetail};
+use relay_core::{init_script_direct, init_script_tunnel, inject_script, observer_script, partition_dir, picker_overlay_script, picker_remove_script, PickerStep, SiteDriverDetail};
 use tauri::webview::{Webview, WebviewBuilder};
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl};
 
@@ -31,11 +38,17 @@ const DRAWER_WIDTH: f64 = 600.0;
 
 /// Open (or focus, if already open) the account view for one worker.
 /// Returns `"opened"` or `"already-open"`.
+///
+/// `proxy_url` is the live tunnel's SOCKS5 URL for tunnel workers
+/// (`Some("socks5://127.0.0.1:<port>")`) and `None` for direct workers.
+/// `block_heavy_media` selects the direct-mode media blocker only.
 pub fn open_account_view(
     app: &AppHandle,
     webviews: &WorkerWebviews,
     worker: &relay_core::Worker,
     driver: &SiteDriverDetail,
+    proxy_url: Option<&str>,
+    block_heavy_media: bool,
 ) -> Result<String, String> {
     if webviews
         .lock()
@@ -44,10 +57,10 @@ pub fn open_account_view(
     {
         return Ok("already-open".to_string());
     }
-    if worker.network_mode == "tunnel" {
+    if worker.network_mode == "tunnel" && proxy_url.is_none() {
         return Err(
-            "This worker routes through the US Tunnel, which arrives in M3. \
-             Switch it to Direct or wait for the tunnel milestone."
+            "This worker routes through the US Tunnel, but its tunnel is not connected. \
+             Start the tunnel profile in the Tunnel view first."
                 .to_string(),
         );
     }
@@ -66,12 +79,23 @@ pub fn open_account_view(
         .app_data_dir()
         .map_err(|e| e.to_string())?
         .join(partition_dir(&worker.id));
-    let builder = WebviewBuilder::new(
+    let guard_script = if worker.network_mode == "tunnel" {
+        init_script_tunnel()
+    } else {
+        init_script_direct(block_heavy_media)
+    };
+    let mut builder = WebviewBuilder::new(
         format!("worker-{}", worker.id),
         WebviewUrl::External(url),
     )
     .data_directory(data_dir)
-    .initialization_script(init_script());
+    .initialization_script(guard_script);
+    if let Some(proxy) = proxy_url {
+        let proxy: tauri::Url = proxy
+            .parse()
+            .map_err(|_| format!("Tunnel proxy URL is invalid: {proxy}"))?;
+        builder = builder.proxy_url(proxy);
+    }
     let webview = window
         .add_child(
             builder,
@@ -118,5 +142,39 @@ pub fn inject_prompt(
     webview
         .eval(observer_script(driver, account_id, queue_id))
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M5 — visual element picker (DESIGN.md §3.5, relay-core picker.rs).
+// The overlay is injected with `.eval()` into the open account view;
+// the picked element comes back through the `picker_element_picked`
+// command (worker capability, caller-label checked in lib.rs).
+// ---------------------------------------------------------------------------
+
+/// Inject the picker overlay for one calibration step into an open
+/// account view. Fails honestly when the view is not open — the picker
+/// needs the live provider page.
+pub fn start_picker_overlay(
+    webviews: &WorkerWebviews,
+    account_id: &str,
+    step: PickerStep,
+) -> Result<(), String> {
+    let map = webviews.lock().map_err(|e| e.to_string())?;
+    let webview = map
+        .get(account_id)
+        .ok_or_else(|| "Open the account view first — the picker needs the live provider page".to_string())?;
+    webview
+        .eval(picker_overlay_script(step, account_id))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Remove a live picker overlay (stop / save paths).
+pub fn remove_picker_overlay(webviews: &WorkerWebviews, account_id: &str) -> Result<(), String> {
+    let map = webviews.lock().map_err(|e| e.to_string())?;
+    if let Some(webview) = map.get(account_id) {
+        webview.eval(picker_remove_script()).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }

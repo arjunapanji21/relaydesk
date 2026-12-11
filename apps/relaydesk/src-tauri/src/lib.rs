@@ -1,26 +1,62 @@
-// RelayDesk — Tauri v2 desktop host, M1 core shell + M2 workers & @mention relay.
+// RelayDesk — Tauri v2 desktop host, M1 core shell + M2 workers & @mention relay + M3 split-tunnel & guards + M4 browser & bridge.
 // M1: app health, thread/worker/driver reads, SQLite setup with crash recovery.
 // M2: @mention dispatch (router + persistent FIFO queue), worker account
 // onboarding, account-view webviews (isolated partitions), and the
 // completion-report callback the observer script invokes.
-// No tunnel, no bridge here (M3–M4).
+// M3: tunnel profile CRUD, wireproxy sidecar start/stop, fail-closed
+// kill switch, per-account routing, pre-flight geo guard, Smart
+// Auto-Bypass proxy (loopback, started in setup), and tunnel-aware
+// account views (SOCKS5 proxy + guard scripts).
+// M4: built-in multi-tab browser (isolated per-mode partitions, per-tab
+// network pill, + Bypass Domain) and the Axum-compatible HTTP +
+// WebSocket bridge on 127.0.0.1:47821 (QR pairing, paired devices,
+// real-time broadcast of chat/worker state). The bridge wire server
+// lives in relay-core (no axum in the offline cache) and binds
+// loopback only; see bridge.rs and bridge_host.rs.
+// M5: opt-in LAN bridge bind (one explicit address, never 0.0.0.0,
+// applies on restart) and the visual element picker (overlay injected
+// into the account view, picks come back through the worker-scoped
+// `picker_element_picked` command). RelayClient itself lives in
+// apps/relayclient/ and talks to the bridge over HTTP + WebSocket.
 
+mod bridge_host;
+mod browser_host;
+mod tunnel_host;
 mod worker_host;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use relay_core::{
-    complete_queue_item, enqueue_dispatch, fail_queue_item, get_driver_detail, get_worker,
-    insert_worker, list_messages, list_queue, list_site_drivers, list_threads,
-    list_worker_infos, list_workers, merge_extracted_urls, now_ms, parse_mention,
-    resolve_targets, update_worker_status, CompletionTracker, Message, Observation,
-    QueueItem, SiteDriver, Thread, Worker,
+    add_bypass_domain, bind_smart_proxy, complete_queue_item, delete_tunnel_profile,
+    enqueue_dispatch, fail_queue_item, get_custom_selectors, get_driver_detail,
+    get_tunnel_profile, get_worker, insert_tunnel_profile, insert_worker, list_bypass_domains,
+    list_messages, list_queue, list_site_drivers, list_threads, list_tunnel_profiles,
+    list_worker_infos, list_worker_routing, list_workers, merge_extracted_urls, new_id, now_ms,
+    parse_mention, parse_proxy_url, parse_wireguard_conf, remove_bypass_domain,
+    reset_tunnel_profiles, resolve_targets, save_custom_selectors, serve_smart_proxy,
+    set_default_tunnel_profile, set_worker_routing, tab_proxy_url, update_worker_status,
+    validate_profile, BrowserTab, BypassDomain, CompletionTracker, CustomSelectors,
+    ElementInfo, Message, Observation, PickerSession, PickerStep, QueueItem, SiteDriver,
+    SmartProxyState, Thread, TunnelProfile, Worker, WorkerRouting,
 };
-use relay_core::{apply_migrations, crash_recovery, new_id, open_db, partition_dir};
+use relay_core::{
+    apply_migrations, crash_recovery, create_browser_tab, delete_browser_tab,
+    get_browser_tab, list_browser_tabs, open_db, partition_dir,
+    set_active_browser_tab, set_browser_tab_mode, update_browser_tab_url,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
+use bridge_host::{
+    bridge_bind_settings, broadcast_all_worker_status, broadcast_chat_message,
+    broadcast_worker_status, candidate_lan_endpoints, candidate_lan_ips,
+    generate_pairing_code as bridge_generate_pairing_code, paired_device_views,
+    revoke_paired_device, set_bridge_bind_mode, BridgeRuntime, BridgeStatusView,
+    PairingCodeView,
+};
+use browser_host::{BrowserViewport, BrowserWebviews};
+use tunnel_host::{GuardDecision, TunnelRuntime, TunnelSession, TunnelStatusView};
 use worker_host::WorkerWebviews;
 
 struct AppState {
@@ -30,8 +66,21 @@ struct AppState {
     workers_reset: usize,
     /// Live worker webviews, keyed by account id (worker_host.rs).
     webviews: WorkerWebviews,
+    /// Live browser-tab webviews, keyed by tab id (browser_host.rs).
+    browser_webviews: BrowserWebviews,
     /// In-flight completion trackers, keyed by queue item id.
     trackers: Mutex<HashMap<String, CompletionTracker>>,
+    /// Live tunnel runtime: sidecar child, session, kill switch,
+    /// Smart proxy state (tunnel_host.rs).
+    tunnel: TunnelRuntime,
+    /// Mobile bridge runtime: HTTP + WebSocket server on 127.0.0.1:47821
+    /// (bridge_host.rs). `None` state when disabled or bind failed.
+    /// M5: binds one LAN address instead when LAN mode is opted in.
+    bridge: BridgeRuntime,
+    /// In-progress visual element picker sessions, keyed by account id
+    /// (M5, DESIGN.md §3.5). Picks live here until the user saves
+    /// them — nothing is written to SQLite before that.
+    picker: Mutex<HashMap<String, PickerSession>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,8 +128,20 @@ fn db_path(app: &tauri::AppHandle) -> std::path::PathBuf {
         .join("relaydesk.db")
 }
 
-fn lock_db<'a>(state: &'a State<'_, AppState>) -> Result<std::sync::MutexGuard<'a, Connection>, String> {
+fn lock_db<'a>(state: &'a AppState) -> Result<std::sync::MutexGuard<'a, Connection>, String> {
     state.db.lock().map_err(|e| e.to_string())
+}
+
+/// The live tunnel SOCKS5 address (`127.0.0.1:<wg_port>`) for a tab or
+/// worker whose profile has a live session, or `None` when the tunnel
+/// is not connected. The `socks5://` prefix is stripped: the browser
+/// tab proxy decision (`tab_proxy_url`) takes the bare address.
+fn tunnel_socks_addr(state: &AppState, profile_id: Option<&str>) -> Option<String> {
+    let profile_id = profile_id?;
+    state
+        .tunnel
+        .proxy_url_for_profile(profile_id)
+        .and_then(|url| url.strip_prefix("socks5://").map(str::to_string))
 }
 
 #[tauri::command]
@@ -137,7 +198,7 @@ fn list_queue_cmd(state: State<'_, AppState>) -> Result<Vec<QueueItem>, String> 
 /// (no webview, already running, or nothing pending). An injection
 /// failure cancels that queue item so it never blocks the FIFO.
 fn try_execute_next(
-    state: &State<'_, AppState>,
+    state: &AppState,
     account_id: &str,
 ) -> Result<Option<String>, String> {
     let has_webview = state
@@ -155,6 +216,21 @@ fn try_execute_next(
     let Some(item) = item else {
         return Ok(None);
     };
+    // M3 pre-flight guard (FR-GUARD-01–03): a tunnel worker whose tunnel
+    // is down, whose kill switch tripped, or whose exit country does not
+    // match must not inject. The item is failed with the guard reason so
+    // the FIFO stays clean; the message text is persisted, so the user
+    // can re-send after fixing the tunnel.
+    let guard = {
+        let db = lock_db(&state)?;
+        state.tunnel.guard_allows(&db, account_id)
+    };
+    if let Ok(GuardDecision::Blocked { reason, message }) = guard {
+        let db = lock_db(&state)?;
+        let _ = fail_queue_item(&db, &item.id, reason);
+        eprintln!("RelayDesk dispatch blocked for {account_id}: {message}");
+        return Ok(None);
+    }
     let driver = {
         let db = lock_db(&state)?;
         let worker = get_worker(&db, account_id)
@@ -178,20 +254,19 @@ fn try_execute_next(
     Ok(Some(item.id))
 }
 
-/// Dispatch a submitted `@mention` message (FLOWCHART.md §3):
-/// parse, resolve targets, persist the outbound message + queue rows,
-/// then start execution on any target whose webview is already open.
-/// Targets without an open webview stay `pending` — the UI explains the
-/// worker needs its account view opened and the user signed in.
-#[tauri::command]
-fn dispatch_cmd(
-    state: State<'_, AppState>,
-    thread_id: String,
-    raw_text: String,
+/// Shared dispatch path (FLOWCHART.md §3): used by the desktop composer
+/// (`dispatch_cmd`) and by the bridge inbound loop for RelayClient
+/// `chat.send` (M4, bridge_host.rs). `source_device_id` is the paired
+/// device the message came from, or `None` for desktop submissions.
+pub(crate) fn dispatch_text(
+    state: &AppState,
+    thread_id: &str,
+    raw_text: &str,
+    source_device_id: Option<&str>,
 ) -> Result<DispatchResult, String> {
-    let parsed = parse_mention(&raw_text).map_err(|e| e.to_string())?;
+    let parsed = parse_mention(raw_text).map_err(|e| e.to_string())?;
     let (infos, alias_by_id) = {
-        let db = lock_db(&state)?;
+        let db = lock_db(state)?;
         let infos = list_worker_infos(&db).map_err(|e| e.to_string())?;
         let aliases: HashMap<String, String> = infos
             .iter()
@@ -201,20 +276,43 @@ fn dispatch_cmd(
     };
     let target_ids = resolve_targets(&parsed, &infos).map_err(|e| e.to_string())?;
     let (message_id, queue_ids) = {
-        let mut db = lock_db(&state)?;
+        let mut db = lock_db(state)?;
         enqueue_dispatch(
             &mut db,
-            &thread_id,
-            &raw_text,
+            thread_id,
+            raw_text,
             &parsed.directive,
             &parsed.prompt,
             &target_ids,
+            source_device_id,
         )
         .map_err(|e| e.to_string())?
     };
     let mut targets = Vec::with_capacity(target_ids.len());
     for (account_id, queue_id) in target_ids.iter().zip(queue_ids.iter()) {
-        let execution = match try_execute_next(&state, account_id) {
+        // M3 pre-flight guard, checked before any execution attempt so
+        // the caller learns the exact block reason.
+        let guard = {
+            let db = lock_db(state)?;
+            state.tunnel.guard_allows(&db, account_id)
+        };
+        if let Ok(GuardDecision::Blocked { reason, .. }) = guard {
+            {
+                let db = lock_db(state)?;
+                let _ = fail_queue_item(&db, queue_id, reason);
+            }
+            targets.push(DispatchTarget {
+                account_id: account_id.clone(),
+                alias: alias_by_id
+                    .get(account_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                queue_id: queue_id.clone(),
+                execution: format!("blocked_{reason}"),
+            });
+            continue;
+        }
+        let execution = match try_execute_next(state, account_id) {
             Ok(Some(started)) if started == *queue_id => "injected".to_string(),
             Ok(Some(_)) => "queued".to_string(),
             Ok(None) => {
@@ -247,10 +345,63 @@ fn dispatch_cmd(
     })
 }
 
+/// Dispatch a submitted `@mention` message (FLOWCHART.md §3):
+/// parse, resolve targets, persist the outbound message + queue rows,
+/// then start execution on any target whose webview is already open.
+/// Targets without an open webview stay `pending` — the UI explains the
+/// worker needs its account view opened and the user signed in.
+#[tauri::command]
+fn dispatch_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    raw_text: String,
+) -> Result<DispatchResult, String> {
+    let result = dispatch_text(&state, &thread_id, &raw_text, None)?;
+    // M4: a connected RelayClient sees the workers go busy immediately.
+    for target in &result.targets {
+        broadcast_worker_status(&app, &target.account_id);
+    }
+    Ok(result)
+}
+
+/// The completed inbound message for one queue item, if it exists.
+/// Used to broadcast `chat.message` to paired devices on completion.
+fn message_for_queue(db: &Connection, queue_id: &str) -> Option<Message> {
+    db.query_row(
+        "SELECT m.id, m.thread_id, m.direction, m.sender_alias, m.target_directive, \
+         m.content_text, m.extracted_urls_json, m.status, m.error_reason, m.created_at, m.completed_at \
+         FROM messages m JOIN worker_queue q ON q.message_id = m.id WHERE q.id = ?1",
+        [queue_id],
+        |row| {
+            let urls_json: String = row.get(6)?;
+            let extracted_urls: Vec<relay_core::ExtractedUrl> =
+                serde_json::from_str(&urls_json).unwrap_or_default();
+            Ok(Message {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                direction: row.get(2)?,
+                sender_alias: row.get(3)?,
+                target_directive: row.get(4)?,
+                content_text: row.get(5)?,
+                extracted_urls,
+                status: row.get(7)?,
+                error_reason: row.get(8)?,
+                created_at: row.get(9)?,
+                completed_at: row.get(10)?,
+            })
+        },
+    )
+    .ok()
+}
+
 /// Add a worker account (FLOWCHART.md §7). The alias is normalised to
 /// lowercase; `auto` and `all` are reserved directives, not aliases.
 /// New accounts start `sleeping` — they become usable once the user opens
 /// the account view and signs in natively.
+/// M3: `network_mode = "tunnel"` requires a `tunnel_profile_id`; the
+/// routing is validated through `set_worker_routing`, which refuses a
+/// tunnel mode without a profile.
 #[tauri::command]
 fn create_account_cmd(
     state: State<'_, AppState>,
@@ -258,6 +409,7 @@ fn create_account_cmd(
     display_name: String,
     driver_id: String,
     network_mode: String,
+    tunnel_profile_id: Option<String>,
 ) -> Result<Worker, String> {
     let alias = alias.trim().to_ascii_lowercase();
     if alias.is_empty()
@@ -278,12 +430,23 @@ fn create_account_cmd(
     if network_mode != "direct" && network_mode != "tunnel" {
         return Err("Network mode must be direct or tunnel".to_string());
     }
+    if network_mode == "tunnel" && tunnel_profile_id.as_deref().unwrap_or("").is_empty() {
+        return Err("A tunnel worker needs a tunnel profile — pick one in the Tunnel view first".to_string());
+    }
     let db = lock_db(&state)?;
     if get_driver_detail(&db, &driver_id)
         .map_err(|e| e.to_string())?
         .is_none()
     {
         return Err(format!("No site driver named {driver_id}"));
+    }
+    if let Some(profile_id) = tunnel_profile_id.as_deref() {
+        if get_tunnel_profile(&db, profile_id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!("No tunnel profile named {profile_id}"));
+        }
     }
     let id = new_id("acc");
     let partition = partition_dir(&id);
@@ -295,6 +458,17 @@ fn create_account_cmd(
                 e.to_string()
             }
         })?;
+    if network_mode == "tunnel" {
+        set_worker_routing(
+            &db,
+            &id,
+            "tunnel",
+            tunnel_profile_id.as_deref(),
+            true,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    }
     get_worker(&db, &id)
         .map_err(|e| e.to_string())?
         .ok_or("Account was created but cannot be read back".to_string())
@@ -303,6 +477,7 @@ fn create_account_cmd(
 /// Change a worker's status. Sleeping a worker closes its account view.
 #[tauri::command]
 fn set_worker_status_cmd(
+    app: AppHandle,
     state: State<'_, AppState>,
     account_id: String,
     status: String,
@@ -314,6 +489,8 @@ fn set_worker_status_cmd(
     if status == "sleeping" {
         let _ = worker_host::close_account_view(&state.webviews, &account_id);
     }
+    // M4: paired devices see the status change immediately.
+    broadcast_worker_status(&app, &account_id);
     let db = lock_db(&state)?;
     get_worker(&db, &account_id)
         .map_err(|e| e.to_string())?
@@ -323,13 +500,17 @@ fn set_worker_status_cmd(
 /// Open the account view (live provider webview in an isolated partition)
 /// for one worker. A `sleeping` worker moves to `login_required`: the
 /// account needs a native sign-in inside the view before it can run.
+/// M3: tunnel workers get the live SOCKS5 proxy URL and the tunnel guard
+/// script; direct workers get the host-default guard. A tunnel worker
+/// whose tunnel is not connected is refused (fail-closed) instead of
+/// loading over Direct.
 #[tauri::command]
 fn open_account_view_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
     account_id: String,
 ) -> Result<String, String> {
-    let (worker, driver) = {
+    let (worker, driver, proxy_url, block_heavy_media) = {
         let db = lock_db(&state)?;
         let worker = get_worker(&db, &account_id)
             .map_err(|e| e.to_string())?
@@ -337,9 +518,22 @@ fn open_account_view_cmd(
         let driver = get_driver_detail(&db, &worker.driver_id)
             .map_err(|e| e.to_string())?
             .ok_or("Worker driver no longer exists")?;
-        (worker, driver)
+        let routing = list_worker_routing(&db).map_err(|e| e.to_string())?;
+        let route = routing.iter().find(|w| w.account_id == account_id);
+        let proxy_url = route
+            .and_then(|r| r.tunnel_profile_id.as_deref())
+            .and_then(|profile_id| state.tunnel.proxy_url_for_profile(profile_id));
+        let block_heavy_media = route.map(|r| r.block_heavy_media).unwrap_or(true);
+        (worker, driver, proxy_url, block_heavy_media)
     };
-    let result = worker_host::open_account_view(&app, &state.webviews, &worker, &driver)?;
+    let result = worker_host::open_account_view(
+        &app,
+        &state.webviews,
+        &worker,
+        &driver,
+        proxy_url.as_deref(),
+        block_heavy_media,
+    )?;
     if worker.status == "sleeping" {
         let db = lock_db(&state)?;
         let _ = update_worker_status(&db, &account_id, "login_required");
@@ -357,11 +551,26 @@ fn close_account_view_cmd(state: State<'_, AppState>, account_id: String) -> Res
 /// is complete; on completion the inbound message is persisted, the queue
 /// item is marked done, the worker returns to `idle`, and the next
 /// pending job for that worker starts.
+///
+/// M4 hardening (DESIGN.md §6): the `worker` capability already
+/// restricts this command to the five provider origins on `worker-*`
+/// webviews, but the handler verifies the caller too — the invoking
+/// webview's label must be `worker-<account_id>`. A call from the main
+/// UI window, a browser tab, or a forged payload naming another
+/// account is rejected before any observation is trusted.
 #[tauri::command]
 fn worker_report_result(
+    app: AppHandle,
+    webview: tauri::Webview,
     state: State<'_, AppState>,
     payload: ReportPayload,
 ) -> Result<ReportOutcome, String> {
+    if webview.label() != format!("worker-{}", payload.account_id) {
+        return Err(
+            "worker_report_result may only be called from that worker's account view"
+                .to_string(),
+        );
+    }
     // Ignore observations for jobs that are not running (stale polls
     // after a crash recovery reset the item to pending).
     let is_running = {
@@ -404,11 +613,17 @@ fn worker_report_result(
     };
     if completed {
         let urls = merge_extracted_urls(&payload.text, &payload.hrefs);
-        {
+        let completed_message = {
             let db = lock_db(&state)?;
             complete_queue_item(&db, &payload.queue_id, &payload.text, &urls)
                 .map_err(|e| e.to_string())?;
+            message_for_queue(&db, &payload.queue_id)
+        };
+        // M4: push the reply and the worker's new status to paired devices.
+        if let Some(message) = completed_message {
+            broadcast_chat_message(&app, &message);
         }
+        broadcast_worker_status(&app, &payload.account_id);
         state
             .trackers
             .lock()
@@ -420,6 +635,809 @@ fn worker_report_result(
     Ok(ReportOutcome { completed })
 }
 
+// ---------------------------------------------------------------------------
+// M3 — tunnel commands (PRD FR-NET-01–05, FR-GUARD-01–03)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct GeoGuardView {
+    allowed: bool,
+    reason: Option<String>,
+    message: Option<String>,
+}
+
+#[tauri::command]
+fn list_tunnel_profiles_cmd(state: State<'_, AppState>) -> Result<Vec<TunnelProfile>, String> {
+    let db = lock_db(&state)?;
+    list_tunnel_profiles(&db).map_err(|e| e.to_string())
+}
+
+/// Create a tunnel profile. The config text is validated for structure
+/// (WireGuard conf or proxy URL) and then discarded — on this machine
+/// there is no OS keychain, so profiles are stored without secrets
+/// (`secret_state = 'missing'`) and `start_tunnel` refuses them until a
+/// secret can be stored. Secrets are never written to the DB or a file.
+#[tauri::command]
+fn create_tunnel_profile_cmd(
+    state: State<'_, AppState>,
+    name: String,
+    protocol: String,
+    config_text: String,
+    local_socks_port: u16,
+    expected_country: String,
+    is_default_us: bool,
+) -> Result<TunnelProfile, String> {
+    // Validate the secret's *structure* (WireGuard conf or proxy URL),
+    // then discard the text: on this machine there is no OS keychain,
+    // so the secret itself is never stored.
+    match protocol.as_str() {
+        "wireguard" => {
+            parse_wireguard_conf(&config_text).map_err(|e| e.to_string())?;
+        }
+        "socks5" | "http" => {
+            parse_proxy_url(&config_text).map_err(|e| e.to_string())?;
+        }
+        other => return Err(format!("Unknown tunnel protocol: {other}")),
+    }
+    validate_profile(
+        &name,
+        &protocol,
+        &expected_country,
+        Some(i64::from(local_socks_port)),
+    )
+    .map_err(|e| e.to_string())?;
+    let db = lock_db(&state)?;
+    let id = new_id("tp");
+    insert_tunnel_profile(
+        &db,
+        &id,
+        name.trim(),
+        &protocol,
+        &[],
+        &[],
+        "missing",
+        Some(i64::from(local_socks_port)),
+        expected_country.trim(),
+        is_default_us,
+    )
+    .map_err(|e| e.to_string())?;
+    get_tunnel_profile(&db, &id)
+        .map_err(|e| e.to_string())?
+        .ok_or("Profile was created but cannot be read back".to_string())
+}
+
+#[tauri::command]
+fn delete_tunnel_profile_cmd(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
+    {
+        let session = state
+            .tunnel
+            .session
+            .lock()
+            .map_err(|e| e.to_string())?;
+        if session.as_ref().map(|s| s.profile_id.as_str()) == Some(profile_id.as_str()) {
+            drop(session);
+            let db = lock_db(&state)?;
+            state.tunnel.stop_tunnel(&db)?;
+        }
+    }
+    let db = lock_db(&state)?;
+    delete_tunnel_profile(&db, &profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_default_tunnel_profile_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<(), String> {
+    let db = lock_db(&state)?;
+    set_default_tunnel_profile(&db, &profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn start_tunnel_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<TunnelSession, String> {
+    let db = lock_db(&state)?;
+    state.tunnel.start_tunnel(&db, &profile_id)
+}
+
+#[tauri::command]
+fn stop_tunnel_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    let db = lock_db(&state)?;
+    state.tunnel.stop_tunnel(&db)
+}
+
+/// Runtime snapshot: wireproxy presence, keychain, kill-switch state,
+/// active session, Smart proxy port. Reading it also health-checks the
+/// sidecar — if the SOCKS5 port stopped answering, the kill switch
+/// trips here (fail-closed).
+#[tauri::command]
+fn tunnel_status_cmd(state: State<'_, AppState>) -> Result<TunnelStatusView, String> {
+    let db = lock_db(&state)?;
+    state.tunnel.status(&db)
+}
+
+#[tauri::command]
+fn reset_kill_switch_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    state.tunnel.reset_kill_switch()
+}
+
+/// Manually trip the kill switch (used to test the fail-closed path:
+/// the tunnel stops immediately and dispatch blocks until reset).
+#[tauri::command]
+fn trip_kill_switch_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    reason: String,
+) -> Result<(), String> {
+    let reason = if reason.trim().is_empty() {
+        "tripped manually from the Tunnel view".to_string()
+    } else {
+        reason.trim().to_string()
+    };
+    let db = lock_db(&state)?;
+    state.tunnel.trip_kill_switch(&db, &reason)?;
+    // M4: tunnel workers just flipped to `tunnel_offline` — paired
+    // devices see it immediately.
+    broadcast_all_worker_status(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn list_worker_routing_cmd(state: State<'_, AppState>) -> Result<Vec<WorkerRouting>, String> {
+    let db = lock_db(&state)?;
+    list_worker_routing(&db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_worker_routing_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+    network_mode: String,
+    tunnel_profile_id: Option<String>,
+    require_us_exit: bool,
+    block_heavy_media: bool,
+) -> Result<WorkerRouting, String> {
+    {
+        let db = lock_db(&state)?;
+        set_worker_routing(
+            &db,
+            &account_id,
+            &network_mode,
+            tunnel_profile_id.as_deref(),
+            require_us_exit,
+            block_heavy_media,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let db = lock_db(&state)?;
+    list_worker_routing(&db)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|w| w.account_id == account_id)
+        .ok_or("Worker no longer exists".to_string())
+}
+
+#[tauri::command]
+fn list_bypass_domains_cmd(state: State<'_, AppState>) -> Result<Vec<BypassDomain>, String> {
+    let db = lock_db(&state)?;
+    list_bypass_domains(&db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn add_bypass_domain_cmd(
+    state: State<'_, AppState>,
+    domain: String,
+    include_subdomains: bool,
+    tunnel_profile_id: Option<String>,
+) -> Result<BypassDomain, String> {
+    let domain = domain.trim().to_string();
+    let created = {
+        let db = lock_db(&state)?;
+        let id = add_bypass_domain(
+            &db,
+            &domain,
+            include_subdomains,
+            tunnel_profile_id.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        let created = list_bypass_domains(&db)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|d| d.id == id)
+            .ok_or("Bypass domain was added but cannot be read back".to_string())?;
+        state.tunnel.refresh_smart_bypass(&db)?;
+        created
+    };
+    Ok(created)
+}
+
+#[tauri::command]
+fn remove_bypass_domain_cmd(state: State<'_, AppState>, domain_id: String) -> Result<(), String> {
+    let db = lock_db(&state)?;
+    remove_bypass_domain(&db, &domain_id).map_err(|e| e.to_string())?;
+    state.tunnel.refresh_smart_bypass(&db)?;
+    Ok(())
+}
+
+/// Pre-flight geo-guard verdict for one worker, for the Tunnel view's
+/// per-worker pills (FR-GUARD-01–03).
+#[tauri::command]
+fn geo_guard_status_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<GeoGuardView, String> {
+    let db = lock_db(&state)?;
+    match state.tunnel.guard_allows(&db, &account_id)? {
+        GuardDecision::Allowed => Ok(GeoGuardView {
+            allowed: true,
+            reason: None,
+            message: None,
+        }),
+        GuardDecision::Blocked { reason, message } => Ok(GeoGuardView {
+            allowed: false,
+            reason: Some(reason.to_string()),
+            message: Some(message),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4 — built-in browser + bridge commands (PRD FR-BROWSE-01–03,
+// FR-BRIDGE-01–03; DESIGN.md §4, §5.4)
+// ---------------------------------------------------------------------------
+
+/// Viewport bounds in logical pixels, as reported by the React Browser
+/// view's `ResizeObserver` (relative to the main window).
+#[derive(Debug, Deserialize)]
+struct ViewportArgs {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl From<ViewportArgs> for BrowserViewport {
+    fn from(v: ViewportArgs) -> Self {
+        BrowserViewport {
+            x: v.x,
+            y: v.y,
+            width: v.width,
+            height: v.height,
+        }
+    }
+}
+
+/// The live tunnel SOCKS5 address + Smart proxy port for one tab's
+/// network mode, from the tunnel runtime.
+fn tab_network(state: &AppState, tab: &BrowserTab) -> (Option<String>, Option<u16>) {
+    (
+        tunnel_socks_addr(state, tab.tunnel_profile_id.as_deref()),
+        state.tunnel.smart_port,
+    )
+}
+
+#[tauri::command]
+fn list_browser_tabs_cmd(state: State<'_, AppState>) -> Result<Vec<BrowserTab>, String> {
+    let db = lock_db(&state)?;
+    list_browser_tabs(&db).map_err(|e| e.to_string())
+}
+
+/// Create a tab and open its webview immediately. A US tab is refused
+/// before anything is persisted when its tunnel is not connected
+/// (fail-closed); a Smart tab is refused when the Smart proxy is down.
+#[tauri::command]
+fn create_browser_tab_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    network_mode: String,
+    tunnel_profile_id: Option<String>,
+    viewport: ViewportArgs,
+) -> Result<BrowserTab, String> {
+    if network_mode == "us" && tunnel_profile_id.as_deref().unwrap_or("").is_empty() {
+        return Err("A US Tunnel tab needs a tunnel profile".to_string());
+    }
+    {
+        let socks = tunnel_socks_addr(&state, tunnel_profile_id.as_deref());
+        tab_proxy_url(&network_mode, socks.as_deref(), state.tunnel.smart_port)?;
+    }
+    let tab = {
+        let db = lock_db(&state)?;
+        create_browser_tab(&db, &url, &network_mode, tunnel_profile_id.as_deref())
+            .map_err(|e| e.to_string())?
+    };
+    let (socks, smart_port) = tab_network(&state, &tab);
+    browser_host::open_browser_tab(
+        &app,
+        &state.browser_webviews,
+        &tab,
+        socks.as_deref(),
+        smart_port,
+        &viewport.into(),
+    )?;
+    Ok(tab)
+}
+
+/// Open an existing tab's webview (after a restart, or after the tab
+/// was closed and re-created). Returns "opened" / "already-open".
+#[tauri::command]
+fn open_browser_tab_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+    viewport: ViewportArgs,
+) -> Result<String, String> {
+    let tab = {
+        let db = lock_db(&state)?;
+        get_browser_tab(&db, &tab_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Browser tab no longer exists".to_string())?
+    };
+    let (socks, smart_port) = tab_network(&state, &tab);
+    browser_host::open_browser_tab(
+        &app,
+        &state.browser_webviews,
+        &tab,
+        socks.as_deref(),
+        smart_port,
+        &viewport.into(),
+    )
+}
+
+/// Navigate a tab (address bar). Updates the persisted URL, then loads
+/// it in the tab's webview — opening the webview first if it is not
+/// open yet (e.g. after a restart).
+#[tauri::command]
+fn navigate_browser_tab_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+    url: String,
+    viewport: ViewportArgs,
+) -> Result<BrowserTab, String> {
+    {
+        let db = lock_db(&state)?;
+        update_browser_tab_url(&db, &tab_id, &url).map_err(|e| e.to_string())?;
+    }
+    let tab = {
+        let db = lock_db(&state)?;
+        get_browser_tab(&db, &tab_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Browser tab no longer exists".to_string())?
+    };
+    let webview_open = state
+        .browser_webviews
+        .lock()
+        .map_err(|e| e.to_string())?
+        .contains_key(&tab_id);
+    if webview_open {
+        browser_host::navigate_browser_tab(&state.browser_webviews, &tab_id, &tab.url)?;
+    } else {
+        let (socks, smart_port) = tab_network(&state, &tab);
+        browser_host::open_browser_tab(
+            &app,
+            &state.browser_webviews,
+            &tab,
+            socks.as_deref(),
+            smart_port,
+            &viewport.into(),
+        )?;
+    }
+    Ok(tab)
+}
+
+/// Change a tab's network mode. The proxy is validated first (a US tab
+/// without a live tunnel is refused before the DB row changes); the
+/// webview is then closed and re-opened on the new partition + proxy,
+/// because a webview cannot change either after creation.
+#[tauri::command]
+fn set_browser_tab_mode_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+    network_mode: String,
+    tunnel_profile_id: Option<String>,
+    viewport: ViewportArgs,
+) -> Result<BrowserTab, String> {
+    if network_mode == "us" && tunnel_profile_id.as_deref().unwrap_or("").is_empty() {
+        return Err("A US Tunnel tab needs a tunnel profile".to_string());
+    }
+    {
+        let socks = tunnel_socks_addr(&state, tunnel_profile_id.as_deref());
+        tab_proxy_url(&network_mode, socks.as_deref(), state.tunnel.smart_port)?;
+    }
+    {
+        let db = lock_db(&state)?;
+        set_browser_tab_mode(&db, &tab_id, &network_mode, tunnel_profile_id.as_deref())
+            .map_err(|e| e.to_string())?;
+    }
+    let tab = {
+        let db = lock_db(&state)?;
+        get_browser_tab(&db, &tab_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Browser tab no longer exists".to_string())?
+    };
+    let (socks, smart_port) = tab_network(&state, &tab);
+    browser_host::reopen_browser_tab(
+        &app,
+        &state.browser_webviews,
+        &tab,
+        socks.as_deref(),
+        smart_port,
+        &viewport.into(),
+    )?;
+    Ok(tab)
+}
+
+/// Make a tab active: persisted, and its webview shown (opened first
+/// if needed) at the reported viewport bounds.
+#[tauri::command]
+fn set_browser_tab_active_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+    viewport: ViewportArgs,
+) -> Result<(), String> {
+    {
+        let db = lock_db(&state)?;
+        set_active_browser_tab(&db, &tab_id).map_err(|e| e.to_string())?;
+    }
+    let tab = {
+        let db = lock_db(&state)?;
+        get_browser_tab(&db, &tab_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Browser tab no longer exists".to_string())?
+    };
+    let webview_open = state
+        .browser_webviews
+        .lock()
+        .map_err(|e| e.to_string())?
+        .contains_key(&tab_id);
+    if webview_open {
+        browser_host::show_browser_tab(&state.browser_webviews, &tab_id)?;
+        browser_host::layout_browser_tab(&state.browser_webviews, &tab_id, &viewport.into())?;
+    } else {
+        let (socks, smart_port) = tab_network(&state, &tab);
+        browser_host::open_browser_tab(
+            &app,
+            &state.browser_webviews,
+            &tab,
+            socks.as_deref(),
+            smart_port,
+            &viewport.into(),
+        )?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn close_browser_tab_cmd(state: State<'_, AppState>, tab_id: String) -> Result<(), String> {
+    browser_host::close_browser_tab(&state.browser_webviews, &tab_id)?;
+    let db = lock_db(&state)?;
+    delete_browser_tab(&db, &tab_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn layout_browser_viewport_cmd(
+    state: State<'_, AppState>,
+    tab_id: String,
+    viewport: ViewportArgs,
+) -> Result<(), String> {
+    browser_host::layout_browser_tab(&state.browser_webviews, &tab_id, &viewport.into())
+}
+
+#[tauri::command]
+fn hide_browser_tabs_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    browser_host::hide_all_browser_tabs(&state.browser_webviews)
+}
+
+#[tauri::command]
+fn browser_tab_nav_cmd(
+    state: State<'_, AppState>,
+    tab_id: String,
+    action: String,
+) -> Result<(), String> {
+    browser_host::browser_tab_nav(&state.browser_webviews, &tab_id, &action)
+}
+
+/// Bridge runtime snapshot for the Pairing view (listening address,
+/// paired/connected device counts, bind failure if any).
+#[tauri::command]
+fn bridge_status_cmd(state: State<'_, AppState>) -> Result<BridgeStatusView, String> {
+    let db = lock_db(&state)?;
+    Ok(state.bridge.status(&db))
+}
+
+/// Generate a one-time pairing code (5-minute TTL). The code is
+/// returned once for the QR payload and never logged.
+#[tauri::command]
+fn generate_pairing_code_cmd(state: State<'_, AppState>) -> Result<PairingCodeView, String> {
+    let db = lock_db(&state)?;
+    bridge_generate_pairing_code(&db, &state.bridge)
+}
+
+#[tauri::command]
+fn list_paired_devices_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<relay_core::PairedDeviceView>, String> {
+    let db = lock_db(&state)?;
+    paired_device_views(&db)
+}
+
+/// Revoke a paired device: the token stops working immediately and the
+/// device's live WebSocket is dropped. Returns `true` when a live
+/// device was revoked.
+#[tauri::command]
+fn revoke_device_cmd(state: State<'_, AppState>, device_id: String) -> Result<bool, String> {
+    let db = lock_db(&state)?;
+    revoke_paired_device(&db, &state.bridge, &device_id)
+}
+
+// ---------------------------------------------------------------------------
+// M5 — LAN bridge bind (PRD FR-BRIDGE-01) + visual element picker
+// (DESIGN.md §3.5, PRD FR-AGENT-04).
+// ---------------------------------------------------------------------------
+
+/// The persisted bridge bind settings, for the Pairing view's LAN
+/// section: `(mode, lan_ip)`.
+#[derive(Debug, Serialize)]
+struct BridgeBindSettings {
+    mode: String,
+    lan_ip: Option<String>,
+    /// LAN addresses this host owns (address picker options).
+    candidates: Vec<String>,
+    /// `http://<lan-ip>:<port>` endpoints for the current port.
+    endpoints: Vec<String>,
+}
+
+#[tauri::command]
+fn bridge_bind_settings_cmd(state: State<'_, AppState>) -> Result<BridgeBindSettings, String> {
+    let db = lock_db(&state)?;
+    let (mode, lan_ip) = bridge_bind_settings(&db);
+    let port = state.bridge.port.unwrap_or(relay_core::BRIDGE_PORT);
+    Ok(BridgeBindSettings {
+        mode,
+        lan_ip,
+        candidates: candidate_lan_ips(),
+        endpoints: candidate_lan_endpoints(port),
+    })
+}
+
+/// Set the bridge bind mode (`loopback` or `lan` + IP). Takes effect
+/// on the next RelayDesk start; the returned note says so.
+#[tauri::command]
+fn set_bridge_bind_mode_cmd(
+    state: State<'_, AppState>,
+    mode: String,
+    lan_ip: Option<String>,
+) -> Result<String, String> {
+    let db = lock_db(&state)?;
+    set_bridge_bind_mode(&db, &mode, lan_ip.as_deref())
+}
+
+/// One picked calibration step, for the Account Drawer's picker UI.
+#[derive(Debug, Serialize)]
+struct PickedStepView {
+    step: String,
+    label: String,
+    selector: String,
+}
+
+/// Picker state for the Account Drawer.
+#[derive(Debug, Serialize)]
+struct PickerStatusView {
+    account_id: String,
+    active: bool,
+    current_step: Option<String>,
+    current_label: Option<String>,
+    current_skippable: bool,
+    picked: Vec<PickedStepView>,
+    is_complete: bool,
+    /// Saved custom selectors for this account, if calibrated before.
+    saved: Option<CustomSelectors>,
+}
+
+fn picker_status_view(
+    db: &Connection,
+    sessions: &HashMap<String, PickerSession>,
+    account_id: &str,
+) -> PickerStatusView {
+    let saved = get_custom_selectors(db, account_id).ok().flatten();
+    let Some(session) = sessions.get(account_id) else {
+        return PickerStatusView {
+            account_id: account_id.to_string(),
+            active: false,
+            current_step: None,
+            current_label: None,
+            current_skippable: false,
+            picked: Vec::new(),
+            is_complete: false,
+            saved,
+        };
+    };
+    let picked = PickerStep::all()
+        .iter()
+        .filter_map(|step| {
+            session.picked.get(step).map(|selector| PickedStepView {
+                step: format!("{step:?}").to_ascii_lowercase(),
+                label: step.label().to_string(),
+                selector: selector.clone(),
+            })
+        })
+        .collect();
+    PickerStatusView {
+        account_id: account_id.to_string(),
+        active: true,
+        current_step: Some(format!("{:?}", session.current).to_ascii_lowercase()),
+        current_label: Some(session.current.label().to_string()),
+        current_skippable: session.current.skippable(),
+        picked,
+        is_complete: session.is_complete(),
+        saved,
+    }
+}
+
+/// Start (or resume) a picker session for one worker: injects the
+/// overlay for the current step into the open account view.
+#[tauri::command]
+fn start_picker_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<PickerStatusView, String> {
+    let step = {
+        let mut sessions = state.picker.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .entry(account_id.clone())
+            .or_insert_with(|| PickerSession::new(&account_id));
+        session.current
+    };
+    worker_host::start_picker_overlay(&state.webviews, &account_id, step)?;
+    let sessions = state.picker.lock().map_err(|e| e.to_string())?;
+    let db = lock_db(&state)?;
+    Ok(picker_status_view(&db, &sessions, &account_id))
+}
+
+#[tauri::command]
+fn picker_status_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<PickerStatusView, String> {
+    let sessions = state.picker.lock().map_err(|e| e.to_string())?;
+    let db = lock_db(&state)?;
+    Ok(picker_status_view(&db, &sessions, &account_id))
+}
+
+/// Skip the current picker step (only skippable steps) and inject the
+/// overlay for the next step — or remove the overlay when calibration
+/// is done.
+#[tauri::command]
+fn picker_skip_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<PickerStatusView, String> {
+    let next = {
+        let mut sessions = state.picker.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get_mut(&account_id)
+            .ok_or("No picker session is running for this worker")?;
+        session.skip()?
+    };
+    match next {
+        Some(step) => {
+            worker_host::start_picker_overlay(&state.webviews, &account_id, step)?;
+        }
+        None => {
+            worker_host::remove_picker_overlay(&state.webviews, &account_id)?;
+        }
+    }
+    let sessions = state.picker.lock().map_err(|e| e.to_string())?;
+    let db = lock_db(&state)?;
+    Ok(picker_status_view(&db, &sessions, &account_id))
+}
+
+/// Stop a picker session without saving: removes the overlay and
+/// drops the in-progress picks.
+#[tauri::command]
+fn stop_picker_cmd(state: State<'_, AppState>, account_id: String) -> Result<(), String> {
+    worker_host::remove_picker_overlay(&state.webviews, &account_id)?;
+    state
+        .picker
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&account_id);
+    Ok(())
+}
+
+/// A picked element from a worker webview's overlay script (DESIGN.md
+/// §3.5). Granted only to `worker-*` webviews by the worker
+/// capability — and the handler verifies the caller label too, the
+/// same defence-in-depth as `worker_report_result`: a provider page
+/// can only pick elements for its own account, and the selector is
+/// built by `build_selector` from the element's own attributes.
+#[derive(Debug, Deserialize)]
+struct PickerPickPayload {
+    account_id: String,
+    step: PickerStep,
+    element: ElementInfo,
+}
+
+#[tauri::command]
+fn picker_element_picked(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    payload: PickerPickPayload,
+) -> Result<PickerStatusView, String> {
+    if webview.label() != format!("worker-{}", payload.account_id) {
+        return Err(
+            "picker_element_picked may only be called from that worker's account view"
+                .to_string(),
+        );
+    }
+    let next = {
+        let mut sessions = state.picker.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get_mut(&payload.account_id)
+            .ok_or("No picker session is running for this worker")?;
+        if session.current != payload.step {
+            return Err(format!(
+                "Picker is on step {:?}, not {:?} — the pick is stale",
+                session.current, payload.step
+            ));
+        }
+        session.pick(&payload.element)
+    };
+    match next {
+        Some(step) => {
+            worker_host::start_picker_overlay(&state.webviews, &payload.account_id, step)?;
+        }
+        None => {
+            worker_host::remove_picker_overlay(&state.webviews, &payload.account_id)?;
+        }
+    }
+    let sessions = state.picker.lock().map_err(|e| e.to_string())?;
+    let db = lock_db(&state)?;
+    Ok(picker_status_view(&db, &sessions, &payload.account_id))
+}
+
+/// Save the collected selectors for one worker and end the session.
+/// Fails honestly when a required step is missing.
+#[tauri::command]
+fn save_picker_selectors_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<CustomSelectors, String> {
+    let selectors = {
+        let sessions = state.picker.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(&account_id)
+            .ok_or("No picker session is running for this worker")?;
+        session.to_custom_selectors()?
+    };
+    {
+        let db = lock_db(&state)?;
+        save_custom_selectors(&db, &account_id, &selectors).map_err(|e| e.to_string())?;
+    }
+    worker_host::remove_picker_overlay(&state.webviews, &account_id)?;
+    state
+        .picker
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&account_id);
+    Ok(selectors)
+}
+
+/// The saved custom selectors for one worker, if calibrated before.
+#[tauri::command]
+fn get_custom_selectors_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<Option<CustomSelectors>, String> {
+    let db = lock_db(&state)?;
+    get_custom_selectors(&db, &account_id).map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -427,7 +1445,7 @@ pub fn run() {
         .setup(|app| {
             let path = db_path(app.handle());
             let conn = open_db(&path).expect("open relaydesk.db");
-            apply_migrations(&conn).expect("apply migrations/001_init.sql");
+            apply_migrations(&conn).expect("apply migrations/001_init.sql + 002");
             let (queue_reset, workers_reset) =
                 crash_recovery(&conn).expect("crash recovery");
             if queue_reset > 0 || workers_reset > 0 {
@@ -435,14 +1453,63 @@ pub fn run() {
                     "RelayDesk crash recovery: reset {queue_reset} queued rows, {workers_reset} workers"
                 );
             }
+            // M3: a tunnel never survives a restart — any profile left
+            // `connecting`/`connected`/`error` goes back to
+            // `disconnected` (fail-closed; the sidecar is gone).
+            let tunnel_reset =
+                reset_tunnel_profiles(&conn).expect("reset tunnel profiles");
+            if tunnel_reset > 0 {
+                eprintln!("RelayDesk tunnel reset: {tunnel_reset} profiles back to disconnected");
+            }
+            // M3: Smart Auto-Bypass proxy on a loopback port (OS-assigned).
+            // It serves Built-in Browser tabs in Smart mode (M4 wires the
+            // tabs up); the proxy itself is live from startup.
+            let smart_state = Arc::new(Mutex::new(SmartProxyState::default()));
+            let smart_port = match tauri::async_runtime::block_on(bind_smart_proxy(0)) {
+                Ok(listener) => {
+                    let port = listener.local_addr().map(|a| a.port()).ok();
+                    let state = Arc::clone(&smart_state);
+                    tauri::async_runtime::spawn(async move {
+                        let _ = serve_smart_proxy(listener, state).await;
+                    });
+                    port
+                }
+                Err(e) => {
+                    eprintln!("RelayDesk Smart proxy failed to bind: {e}");
+                    None
+                }
+            };
+            {
+                let domains = list_bypass_domains(&conn).expect("list bypass domains");
+                let mut state = smart_state.lock().expect("lock Smart proxy state");
+                state.bypass_domains = domains;
+            }
+            // M4: mobile bridge on loopback only (127.0.0.1:47821, never
+            // 0.0.0.0 — see bridge_host.rs). A bind failure or a disabled
+            // setting never fails startup; the Pairing view reports it.
+            let (bridge_runtime, bridge_inbound_rx) = bridge_host::start_bridge(
+                &conn,
+                &path,
+                "RelayDesk".to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            );
             app.manage(AppState {
                 db: Mutex::new(conn),
                 db_path: path.to_string_lossy().into_owned(),
                 queue_reset,
                 workers_reset,
                 webviews: WorkerWebviews::new(HashMap::new()),
+                browser_webviews: BrowserWebviews::new(HashMap::new()),
                 trackers: Mutex::new(HashMap::new()),
+                tunnel: TunnelRuntime::new(smart_state, smart_port),
+                bridge: bridge_runtime,
+                picker: Mutex::new(HashMap::new()),
             });
+            // M4: drain inbound `chat.send` frames from paired devices.
+            if let Some(rx) = bridge_inbound_rx {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(bridge_host::bridge_inbound_loop(handle, rx));
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -457,7 +1524,45 @@ pub fn run() {
             set_worker_status_cmd,
             open_account_view_cmd,
             close_account_view_cmd,
-            worker_report_result
+            worker_report_result,
+            list_tunnel_profiles_cmd,
+            create_tunnel_profile_cmd,
+            delete_tunnel_profile_cmd,
+            set_default_tunnel_profile_cmd,
+            start_tunnel_cmd,
+            stop_tunnel_cmd,
+            tunnel_status_cmd,
+            reset_kill_switch_cmd,
+            trip_kill_switch_cmd,
+            list_worker_routing_cmd,
+            set_worker_routing_cmd,
+            list_bypass_domains_cmd,
+            add_bypass_domain_cmd,
+            remove_bypass_domain_cmd,
+            geo_guard_status_cmd,
+            list_browser_tabs_cmd,
+            create_browser_tab_cmd,
+            open_browser_tab_cmd,
+            navigate_browser_tab_cmd,
+            set_browser_tab_mode_cmd,
+            set_browser_tab_active_cmd,
+            close_browser_tab_cmd,
+            layout_browser_viewport_cmd,
+            hide_browser_tabs_cmd,
+            browser_tab_nav_cmd,
+            bridge_status_cmd,
+            generate_pairing_code_cmd,
+            list_paired_devices_cmd,
+            revoke_device_cmd,
+            bridge_bind_settings_cmd,
+            set_bridge_bind_mode_cmd,
+            start_picker_cmd,
+            picker_status_cmd,
+            picker_skip_cmd,
+            stop_picker_cmd,
+            picker_element_picked,
+            save_picker_selectors_cmd,
+            get_custom_selectors_cmd
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
