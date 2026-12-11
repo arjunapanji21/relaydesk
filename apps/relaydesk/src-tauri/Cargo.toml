@@ -17,6 +17,10 @@ tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
+# M4: the bridge inbound channel (tokio mpsc) crosses the relay-core /
+# Tauri boundary, so the Tauri crate needs tokio as a direct dependency
+# too. Same version as relay-core; resolves from the local cargo cache.
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time", "sync"] }
 relay-core = { path = "../../../crates/relay-core" }
 
 
