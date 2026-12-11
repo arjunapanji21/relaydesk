@@ -1,6 +1,7 @@
 use rusqlite::{Connection, Result};
 
-use crate::types::{SiteDriver, Thread, Worker};
+use crate::router::WorkerInfo;
+use crate::types::{ExtractedUrl, Message, SiteDriver, SiteDriverDetail, Thread, Worker};
 
 /// The migration, copied verbatim from the spec (DATABASE.md §1.3, §3, §4).
 /// Nothing in it is invented here; it lives in `migrations/001_init.sql`.
@@ -70,21 +71,10 @@ pub fn list_threads(conn: &Connection) -> Result<Vec<Thread>> {
 /// All worker accounts, by alias.
 pub fn list_workers(conn: &Connection) -> Result<Vec<Worker>> {
     let mut stmt = conn.prepare(
-        "SELECT id, alias, display_name, driver_id, network_mode, status, \
+        "SELECT id, alias, display_name, driver_id, partition_dir, network_mode, status, \
          is_enabled, last_used_at FROM ai_accounts ORDER BY alias ASC",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(Worker {
-            id: row.get(0)?,
-            alias: row.get(1)?,
-            display_name: row.get(2)?,
-            driver_id: row.get(3)?,
-            network_mode: row.get(4)?,
-            status: row.get(5)?,
-            is_enabled: row.get::<_, i64>(6)? != 0,
-            last_used_at: row.get(7)?,
-        })
-    })?;
+    let rows = stmt.query_map([], worker_row)?;
     rows.collect()
 }
 
@@ -101,6 +91,152 @@ pub fn list_site_drivers(conn: &Connection) -> Result<Vec<SiteDriver>> {
             default_url: row.get(2)?,
             stability_ms: row.get(3)?,
             is_builtin: row.get::<_, i64>(4)? != 0,
+        })
+    })?;
+    rows.collect()
+}
+
+/// One site driver with its full DOM selector set, or `None`.
+/// (DESIGN.md §3.3 — the injector and observer need the selectors.)
+pub fn get_driver_detail(conn: &Connection, driver_id: &str) -> Result<Option<SiteDriverDetail>> {
+    let row = conn.query_row(
+        "SELECT id, name, default_url, input_selector, submit_selector, \
+         message_selector, generating_indicator_selector, stability_ms, is_builtin \
+         FROM site_drivers WHERE id = ?1",
+        rusqlite::params![driver_id],
+        |row| {
+            Ok(SiteDriverDetail {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                default_url: row.get(2)?,
+                input_selector: row.get(3)?,
+                submit_selector: row.get(4)?,
+                message_selector: row.get(5)?,
+                generating_indicator_selector: row.get(6)?,
+                stability_ms: row.get(7)?,
+                is_builtin: row.get::<_, i64>(8)? != 0,
+            })
+        },
+    );
+    match row {
+        Ok(d) => Ok(Some(d)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// One worker account by id, or `None`.
+pub fn get_worker(conn: &Connection, account_id: &str) -> Result<Option<Worker>> {
+    let row = conn.query_row(
+        "SELECT id, alias, display_name, driver_id, partition_dir, network_mode, status, \
+         is_enabled, last_used_at FROM ai_accounts WHERE id = ?1",
+        rusqlite::params![account_id],
+        worker_row,
+    );
+    match row {
+        Ok(w) => Ok(Some(w)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn worker_row(row: &rusqlite::Row) -> Result<Worker> {
+    Ok(Worker {
+        id: row.get(0)?,
+        alias: row.get(1)?,
+        display_name: row.get(2)?,
+        driver_id: row.get(3)?,
+        partition_dir: row.get(4)?,
+        network_mode: row.get(5)?,
+        status: row.get(6)?,
+        is_enabled: row.get::<_, i64>(7)? != 0,
+        last_used_at: row.get(8)?,
+    })
+}
+
+/// Worker facts the router needs: every account plus its live queue depth.
+/// (DESIGN.md §3.1 — `@auto` picks the least-recently-used idle worker,
+/// falling back to the shortest queue.)
+pub fn list_worker_infos(conn: &Connection) -> Result<Vec<WorkerInfo>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.alias, a.status, a.is_enabled, a.last_used_at, \
+         (SELECT COUNT(*) FROM worker_queue w WHERE w.account_id = a.id \
+          AND w.status IN ('pending', 'running')) \
+         FROM ai_accounts a ORDER BY a.alias ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(WorkerInfo {
+            id: row.get(0)?,
+            alias: row.get(1)?,
+            status: row.get(2)?,
+            is_enabled: row.get::<_, i64>(3)? != 0,
+            last_used_at: row.get(4)?,
+            queue_depth: row.get::<_, i64>(5)? as usize,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Insert a new worker account (M2 account onboarding, FLOWCHART.md §7).
+/// The alias must already be validated by the caller (lowercase, unique,
+/// not `auto` / `all`); the database enforces uniqueness too.
+pub fn insert_worker(
+    conn: &Connection,
+    id: &str,
+    alias: &str,
+    display_name: &str,
+    driver_id: &str,
+    network_mode: &str,
+    partition_dir: &str,
+) -> Result<()> {
+    let now = crate::util::now_ms();
+    conn.execute(
+        "INSERT INTO ai_accounts (id, alias, display_name, driver_id, partition_dir, \
+         network_mode, status, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'sleeping', ?7, ?7)",
+        rusqlite::params![id, alias, display_name, driver_id, partition_dir, network_mode, now],
+    )?;
+    Ok(())
+}
+
+/// Change a worker's status. Only the statuses the spec allows
+/// (DATABASE.md §3.2) are accepted here; anything else is rejected
+/// before it reaches SQLite.
+pub fn update_worker_status(conn: &Connection, account_id: &str, status: &str) -> Result<()> {
+    const ALLOWED: [&str; 5] = ["idle", "busy", "sleeping", "login_required", "tunnel_offline"];
+    if !ALLOWED.contains(&status) {
+        return Err(rusqlite::Error::InvalidParameterName(status.to_string()));
+    }
+    conn.execute(
+        "UPDATE ai_accounts SET status = ?1, updated_at = ?2 WHERE id = ?3",
+        rusqlite::params![status, crate::util::now_ms(), account_id],
+    )?;
+    Ok(())
+}
+
+/// All messages of one thread, oldest first (the chat timeline).
+pub fn list_messages(conn: &Connection, thread_id: &str) -> Result<Vec<Message>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, direction, sender_alias, target_directive, \
+         content_text, extracted_urls_json, status, error_reason, created_at, completed_at \
+         FROM messages WHERE thread_id = ?1 ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![thread_id], |row| {
+        let urls_json: String = row.get(6)?;
+        let extracted_urls: Vec<ExtractedUrl> =
+            serde_json::from_str(&urls_json).unwrap_or_default();
+        Ok(Message {
+            id: row.get(0)?,
+            thread_id: row.get(1)?,
+            direction: row.get(2)?,
+            sender_alias: row.get(3)?,
+            target_directive: row.get(4)?,
+            content_text: row.get(5)?,
+            extracted_urls,
+            status: row.get(7)?,
+            error_reason: row.get(8)?,
+            created_at: row.get(9)?,
+            completed_at: row.get(10)?,
         })
     })?;
     rows.collect()
