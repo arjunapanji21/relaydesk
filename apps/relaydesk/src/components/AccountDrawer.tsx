@@ -1,10 +1,14 @@
 // Slide-over account drawer (DESIGN.md §5.4: 520–640px right overlay).
 // Shows one worker's live state and its isolated partition, and opens the
 // native provider view for sign-in. The provider page renders in a native
-// child webview positioned over this drawer (worker_host.rs); the drawer
-// itself never pretends to be the provider page, and it never asks for
-// provider credentials — sign-in happens natively inside the webview.
-import { useEffect, useState } from "react";
+// child webview positioned over the placeholder rect below the control
+// panel (worker_host.rs) — native webviews always render above HTML, so
+// the drawer reports only the placeholder bounds and its own controls
+// (close, status, picker) stay reachable. The drawer itself never
+// pretends to be the provider page, and it never asks for provider
+// credentials — sign-in happens natively inside the webview, and the
+// host detects it automatically (login-state probe in lib.rs).
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Crosshair, Eye, EyeOff, Moon, Power, X } from "lucide-react";
 import {
   closeAccountView,
@@ -12,6 +16,7 @@ import {
   pickerSkip,
   pickerStatus,
   savePickerSelectors,
+  setAccountViewBounds,
   setWorkerStatus,
   startPicker,
   stopPicker,
@@ -19,6 +24,7 @@ import {
   type PickerStatus,
   type QueueItem,
   type SiteDriver,
+  type Viewport,
   type Worker,
 } from "../lib/api";
 import StatusPill from "./StatusPill";
@@ -35,6 +41,8 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [viewOpen, setViewOpen] = useState(false);
+  const placeholderRef = useRef<HTMLDivElement | null>(null);
+  const viewOpenRef = useRef(false);
   // M5 visual element picker (DESIGN.md §3.5): click provider-page
   // elements to record custom selectors. Needs the account view open.
   const [picker, setPicker] = useState<PickerStatus | null>(null);
@@ -70,6 +78,67 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
     }, 1000);
     return () => window.clearInterval(timer);
   }, [picker?.active, worker.id]);
+
+  const measurePlaceholder = useCallback((): Viewport | null => {
+    const el = placeholderRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return null;
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  }, []);
+
+  // Open the native view over the placeholder once it is laid out, and
+  // keep it aligned on resize (window resize, control panel height).
+  useEffect(() => {
+    if (!viewOpen) return;
+    let cancelled = false;
+    const bounds = measurePlaceholder();
+    if (!bounds) {
+      setViewOpen(false);
+      setNotice("Account view could not be laid out — try again.");
+      return;
+    }
+    openAccountView(worker.id, bounds)
+      .then(() => {
+        if (cancelled) return;
+        viewOpenRef.current = true;
+        setNotice(
+          "Account view opened — sign in inside the provider page below. RelayDesk detects the sign-in automatically and releases queued messages.",
+        );
+        onChanged();
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setViewOpen(false);
+        setNotice(e instanceof Error ? e.message : String(e));
+      });
+    const el = placeholderRef.current;
+    const observer = new ResizeObserver(() => {
+      const next = measurePlaceholder();
+      if (next) {
+        setAccountViewBounds(worker.id, next).catch(() => undefined);
+      }
+    });
+    if (el) observer.observe(el);
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+    };
+    // onChanged is a refresh callback; re-running on its identity
+    // change would reopen the view, so it is deliberately excluded.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewOpen, worker.id, measurePlaceholder]);
+
+  // Closing the drawer (X, Esc, switching worker) must not leave the
+  // native webview floating over the app.
+  useEffect(() => {
+    return () => {
+      if (viewOpenRef.current) {
+        viewOpenRef.current = false;
+        closeAccountView(worker.id).catch(() => undefined);
+      }
+    };
+  }, [worker.id]);
 
   async function pickerRun(fn: () => Promise<PickerStatus | CustomSelectors | void>) {
     setPickerBusy(true);
@@ -132,18 +201,20 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
     }
   }
 
-  const openView = () =>
-    run(async () => {
-      const result = await openAccountView(worker.id);
-      setViewOpen(true);
-      return result;
-    }, "Account view opened — sign in inside the provider page on the right.");
-
   const closeView = () =>
     run(async () => {
       await closeAccountView(worker.id);
+      viewOpenRef.current = false;
       setViewOpen(false);
     }, "Account view closed.");
+
+  const closeDrawer = () => {
+    if (viewOpenRef.current) {
+      viewOpenRef.current = false;
+      closeAccountView(worker.id).catch(() => undefined);
+    }
+    onClose();
+  };
 
   const markSignedIn = () =>
     run(() => setWorkerStatus(worker.id, "idle"), "Marked as signed in — worker is Idle.");
@@ -168,14 +239,20 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
         <button
           type="button"
           aria-label="Close account drawer"
-          onClick={onClose}
+          onClick={closeDrawer}
           className="rounded-lg p-1.5 text-text-secondary hover:bg-elevated"
         >
           <X size={18} strokeWidth={1.5} />
         </button>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-4 py-4">
+      <div
+        className={
+          viewOpen
+            ? "max-h-[45%] shrink-0 overflow-y-auto px-4 py-4"
+            : "flex-1 overflow-y-auto px-4 py-4"
+        }
+      >
         <div className="flex flex-wrap items-center gap-2">
           <StatusPill status={worker.status} />
           <span className="rounded-full border border-border-subtle bg-elevated px-2 py-0.5 text-xs text-text-secondary">
@@ -213,7 +290,7 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
           <button
             type="button"
             disabled={busy}
-            onClick={viewOpen ? closeView : openView}
+            onClick={viewOpen ? closeView : () => setViewOpen(true)}
             className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-3 py-2 text-[14px] font-medium text-white disabled:opacity-60"
           >
             {viewOpen ? <EyeOff size={16} strokeWidth={1.5} /> : <Eye size={16} strokeWidth={1.5} />}
@@ -345,8 +422,9 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
         </div>
 
         <p className="mt-4 text-[13px] leading-relaxed text-text-secondary">
-          Sign in inside the provider page that opens on the right, with your own account.
-          RelayDesk never asks for or stores provider passwords. Dispatch to this worker
+          Sign in inside the provider page below, with your own account.
+          RelayDesk never asks for or stores provider passwords, and it
+          detects the sign-in automatically. Dispatch to this worker
           waits until the account is signed in and Idle.
         </p>
 
@@ -369,6 +447,14 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
           </div>
         )}
       </div>
+
+      {viewOpen && (
+        <div
+          ref={placeholderRef}
+          className="min-h-[240px] flex-1 border-t border-border-subtle bg-elevated"
+          aria-label="Provider account view"
+        />
+      )}
     </div>
   );
 }
