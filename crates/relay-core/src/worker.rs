@@ -254,11 +254,13 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
     }}
     if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
       window.__TAURI_INTERNALS__.invoke("worker_report_result", {{
-        account_id: accountId,
-        queue_id: queueId,
-        generating: generating,
-        text: text,
-        hrefs: hrefs
+        payload: {{
+          account_id: accountId,
+          queue_id: queueId,
+          generating: generating,
+          text: text,
+          hrefs: hrefs
+        }}
       }}).then(function (res) {{
         if (res && res.completed) clearInterval(timer);
       }}).catch(function () {{}});
@@ -270,6 +272,42 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
         gen_sel = gen_sel,
         account_json = account_json,
         queue_json = queue_json
+    )
+}
+
+/// Build the one-shot login-state probe for one worker account view.
+/// The desktop host evals this every couple of seconds while the view
+/// is open; the script reports two strong page signals to the
+/// `worker_report_login_state` command:
+///
+/// * `signed_in` — the driver's chat input is on the page (the
+///   provider only renders it for a signed-in session);
+/// * `login_form` — a password field is on the page (the provider is
+///   showing a sign-in form).
+///
+/// Rust decides the status transition from these signals; the script
+/// itself never guesses. A page that is still loading reports both
+/// false and changes nothing.
+pub fn login_state_script(driver: &SiteDriverDetail, account_id: &str) -> String {
+    let input_sel = serde_json::to_string(&driver.input_selector).unwrap_or_default();
+    let account_json = serde_json::to_string(account_id).unwrap_or_default();
+    format!(
+        r#"(function () {{
+  var signedIn = !!document.querySelector({input_sel});
+  var loginForm = !!document.querySelector('input[type="password"]');
+  if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
+    window.__TAURI_INTERNALS__.invoke("worker_report_login_state", {{
+      payload: {{
+        account_id: {account_json},
+        signed_in: signedIn,
+        login_form: loginForm
+      }}
+    }}).catch(function () {{}});
+  }}
+}})();
+"#,
+        input_sel = input_sel,
+        account_json = account_json
     )
 }
 
@@ -363,5 +401,27 @@ mod tests {
         d.generating_indicator_selector = None;
         let s = observer_script(&d, "acc-1", "q-1");
         assert!(s.contains("generatingSelector = null"));
+    }
+
+    #[test]
+    fn ipc_scripts_wrap_arguments_in_payload() {
+        // Tauri commands take a single `payload` argument; a flat
+        // invoke object never deserialises and the report is lost.
+        let d = driver();
+        let s = observer_script(&d, "acc-1", "q-1");
+        assert!(s.contains("payload: {"), "observer must wrap in payload: {s}");
+        let s = login_state_script(&d, "acc-1");
+        assert!(s.contains("payload: {"), "login probe must wrap in payload: {s}");
+    }
+
+    #[test]
+    fn login_state_script_probes_input_and_password_field() {
+        let d = driver();
+        let s = login_state_script(&d, "acc-1");
+        assert!(s.contains("#prompt-textarea"), "probes the driver chat input");
+        assert!(s.contains("input[type=\"password\"]"), "probes for a sign-in form");
+        assert!(s.contains("worker_report_login_state"));
+        assert!(s.contains("acc-1"));
+        assert!(!s.contains("setInterval"), "one-shot probe; the host polls");
     }
 }

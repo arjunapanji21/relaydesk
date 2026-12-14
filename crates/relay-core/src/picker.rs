@@ -197,9 +197,11 @@ pub fn picker_overlay_script(step: PickerStep, account_id: &str) -> String {
     cleanup();
     if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
       window.__TAURI_INTERNALS__.invoke("picker_element_picked", {{
-        account_id: accountId,
-        step: step,
-        element: info
+        payload: {{
+          account_id: accountId,
+          step: step,
+          element: info
+        }}
       }}).catch(function () {{}});
     }}
   }}

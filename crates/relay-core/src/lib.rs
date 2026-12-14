@@ -135,4 +135,4 @@ pub use tunnel::{
 };
 pub use types::{ExtractedUrl, Message, QueueItem, SiteDriver, SiteDriverDetail, Thread, Worker};
 pub use util::{new_id, now_ms};
-pub use worker::{init_script, init_script_direct, init_script_smart, init_script_tunnel, inject_script, observer_script, partition_dir};
+pub use worker::{init_script, init_script_direct, init_script_smart, init_script_tunnel, inject_script, login_state_script, observer_script, partition_dir};
