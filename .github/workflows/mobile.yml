@@ -1,7 +1,14 @@
-# RelayClient Android debug build (M5).
+# RelayClient Android build (M5): debug APK + signed release APK.
 #
-# Builds the Android debug APK only (no release signing, no iOS — iOS needs a
-# macOS runner with Xcode, add it after Android is green).
+# No iOS — iOS needs a macOS runner with Xcode, add it after Android
+# is green.
+#
+# Release signing: the release APK is signed with the release keystore
+# stored as GitHub Actions secrets (ANDROID_KEYSTORE_BASE64,
+# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD).
+# The keystore was generated 2026-12-14 (alias relaydesk, RSA 2048,
+# validity 10000 days); its backup lives with the project owner —
+# NEVER commit the keystore file to the repo.
 #
 # Why `android init` runs here: the `src-tauri/gen/android` project is
 # NOT committed (it cannot be generated on the dev VM — no Android
@@ -92,4 +99,37 @@ jobs:
         with:
           name: relayclient-debug-apk
           path: apps/relayclient/src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk
+          if-no-files-found: error
+
+      # --- Signed release APK ---
+      # Runs on push to main and manual dispatch only. Pull requests from
+      # forks cannot read repository secrets, so signing is impossible
+      # there and these steps are skipped.
+      - name: Decode release keystore
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/relaydesk-release.keystore"
+          echo "TAURI_ANDROID_KEYSTORE_PATH=${{ runner.temp }}/relaydesk-release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        if: github.event_name != 'pull_request'
+        working-directory: apps/relayclient
+        env:
+          TAURI_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          TAURI_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          TAURI_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        # `tauri android build --apk` builds the RELEASE APK (universal
+        # variant, same as the debug one). Without --apk it builds an AAB.
+        run: npx tauri android build --apk
+
+      - name: Upload release APK
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: relayclient-release-apk
+          # Universal variant mirrors the debug path; plain release/ is a
+          # fallback in case Tauri ever changes the variant layout.
+          path: |
+            apps/relayclient/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
+            apps/relayclient/src-tauri/gen/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
