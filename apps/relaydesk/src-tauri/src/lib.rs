@@ -57,7 +57,7 @@ use bridge_host::{
 };
 use browser_host::{BrowserViewport, BrowserWebviews};
 use tunnel_host::{GuardDecision, TunnelRuntime, TunnelSession, TunnelStatusView};
-use worker_host::WorkerWebviews;
+use worker_host::{AccountViewBounds, WorkerWebviews};
 
 struct AppState {
     db: Mutex<Connection>,
@@ -194,9 +194,15 @@ fn list_queue_cmd(state: State<'_, AppState>) -> Result<Vec<QueueItem>, String> 
 }
 
 /// Try to start the oldest pending job for one worker, if its webview is
-/// open. Returns the started queue id, or `None` when nothing could start
-/// (no webview, already running, or nothing pending). An injection
-/// failure cancels that queue item so it never blocks the FIFO.
+/// open and the worker is signed in (`idle`). Returns the started queue
+/// id, or `None` when nothing could start (no webview, not signed in,
+/// already running, or nothing pending). An injection failure cancels
+/// that queue item so it never blocks the FIFO.
+///
+/// The `idle` gate matters: injecting into a provider sign-in page
+/// would type the prompt into the wrong form. A `login_required`
+/// worker's jobs stay `pending` until the login probe (or the manual
+/// "Mark as signed in") flips it to `idle`, which re-enters here.
 fn try_execute_next(
     state: &AppState,
     account_id: &str,
@@ -208,6 +214,14 @@ fn try_execute_next(
         .contains_key(account_id);
     if !has_webview {
         return Ok(None);
+    }
+    {
+        let db = lock_db(state)?;
+        let worker = get_worker(&db, account_id).map_err(|e| e.to_string())?;
+        match worker {
+            Some(w) if w.status == "idle" => {}
+            _ => return Ok(None),
+        }
     }
     let item = {
         let db = lock_db(&state)?;
@@ -491,6 +505,11 @@ fn set_worker_status_cmd(
     }
     // M4: paired devices see the status change immediately.
     broadcast_worker_status(&app, &account_id);
+    if status == "idle" {
+        // Marking signed in (or waking) must release queued jobs —
+        // without this they would wait for the next dispatch.
+        let _ = try_execute_next(&state, &account_id);
+    }
     let db = lock_db(&state)?;
     get_worker(&db, &account_id)
         .map_err(|e| e.to_string())?
@@ -498,17 +517,26 @@ fn set_worker_status_cmd(
 }
 
 /// Open the account view (live provider webview in an isolated partition)
-/// for one worker. A `sleeping` worker moves to `login_required`: the
+/// for one worker, at the bounds the React drawer reports for its
+/// placeholder rect (the drawer keeps its control panel above the
+/// provider page). A `sleeping` worker moves to `login_required`: the
 /// account needs a native sign-in inside the view before it can run.
 /// M3: tunnel workers get the live SOCKS5 proxy URL and the tunnel guard
 /// script; direct workers get the host-default guard. A tunnel worker
 /// whose tunnel is not connected is refused (fail-closed) instead of
 /// loading over Direct.
+///
+/// Opening the view also starts the login-state poller: every two
+/// seconds the provider page is probed for the chat input (signed in)
+/// or a password field (sign-in form), so a completed sign-in flips
+/// the worker to `idle` and releases queued jobs without the user
+/// having to press anything.
 #[tauri::command]
 fn open_account_view_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
     account_id: String,
+    bounds: ViewportArgs,
 ) -> Result<String, String> {
     let (worker, driver, proxy_url, block_heavy_media) = {
         let db = lock_db(&state)?;
@@ -526,6 +554,7 @@ fn open_account_view_cmd(
         let block_heavy_media = route.map(|r| r.block_heavy_media).unwrap_or(true);
         (worker, driver, proxy_url, block_heavy_media)
     };
+    let bounds: AccountViewBounds = bounds.into();
     let result = worker_host::open_account_view(
         &app,
         &state.webviews,
@@ -533,12 +562,113 @@ fn open_account_view_cmd(
         &driver,
         proxy_url.as_deref(),
         block_heavy_media,
+        &bounds,
     )?;
     if worker.status == "sleeping" {
         let db = lock_db(&state)?;
         let _ = update_worker_status(&db, &account_id, "login_required");
+        broadcast_worker_status(&app, &account_id);
     }
+    if result == "opened" {
+        spawn_login_state_poller(app.clone(), account_id.clone());
+    }
+    // Reopening the view of an already signed-in worker releases any
+    // jobs queued while it was closed.
+    let _ = try_execute_next(&state, &account_id);
     Ok(result)
+}
+
+/// Poll one open account view's login state until it closes. The probe
+/// script reports through `worker_report_login_state`; this loop only
+/// evals it. Stops by itself when the webview is gone.
+fn spawn_login_state_poller(app: AppHandle, account_id: String) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let state = app.state::<AppState>();
+            let driver = {
+                let Ok(db) = state.db.lock() else {
+                    return;
+                };
+                let Ok(Some(worker)) = get_worker(&db, &account_id) else {
+                    return;
+                };
+                match get_driver_detail(&db, &worker.driver_id) {
+                    Ok(Some(driver)) => driver,
+                    _ => return,
+                }
+            };
+            if !worker_host::probe_login_state(&state.webviews, &account_id, &driver) {
+                return;
+            }
+        }
+    });
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginStatePayload {
+    account_id: String,
+    signed_in: bool,
+    login_form: bool,
+}
+
+/// Login-state observation from a worker webview's probe script.
+/// Transitions on strong signals only:
+///
+/// * `login_required` + chat input present → `idle`, queued jobs run;
+/// * `idle` + password field present → `login_required` (the session
+///   expired or was signed out inside the view).
+///
+/// A still-loading page reports neither signal and changes nothing.
+/// Same caller-label verification as `worker_report_result`.
+#[tauri::command]
+fn worker_report_login_state(
+    app: AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    payload: LoginStatePayload,
+) -> Result<(), String> {
+    if webview.label() != format!("worker-{}", payload.account_id) {
+        return Err(
+            "worker_report_login_state may only be called from that worker's account view"
+                .to_string(),
+        );
+    }
+    let next_status = {
+        let db = lock_db(&state)?;
+        let worker = get_worker(&db, &payload.account_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Worker no longer exists")?;
+        let next = match (worker.status.as_str(), payload.signed_in, payload.login_form) {
+            ("login_required", true, false) => Some("idle"),
+            ("idle", _, true) => Some("login_required"),
+            _ => None,
+        };
+        if let Some(status) = next {
+            update_worker_status(&db, &payload.account_id, status)
+                .map_err(|e| e.to_string())?;
+        }
+        next
+    };
+    if let Some(status) = next_status {
+        broadcast_worker_status(&app, &payload.account_id);
+        if status == "idle" {
+            // Sign-in detected: release queued jobs immediately.
+            let _ = try_execute_next(&state, &payload.account_id);
+        }
+    }
+    Ok(())
+}
+
+/// Reposition an open account view to the bounds the React drawer
+/// reports (window resize, control panel height change).
+#[tauri::command]
+fn set_account_view_bounds_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+    bounds: ViewportArgs,
+) -> Result<(), String> {
+    worker_host::set_account_view_bounds(&state.webviews, &account_id, &bounds.into())
 }
 
 #[tauri::command]
@@ -901,6 +1031,17 @@ struct ViewportArgs {
 impl From<ViewportArgs> for BrowserViewport {
     fn from(v: ViewportArgs) -> Self {
         BrowserViewport {
+            x: v.x,
+            y: v.y,
+            width: v.width,
+            height: v.height,
+        }
+    }
+}
+
+impl From<ViewportArgs> for AccountViewBounds {
+    fn from(v: ViewportArgs) -> Self {
+        AccountViewBounds {
             x: v.x,
             y: v.y,
             width: v.width,
@@ -1524,7 +1665,9 @@ pub fn run() {
             set_worker_status_cmd,
             open_account_view_cmd,
             close_account_view_cmd,
+            set_account_view_bounds_cmd,
             worker_report_result,
+            worker_report_login_state,
             list_tunnel_profiles_cmd,
             create_tunnel_profile_cmd,
             delete_tunnel_profile_cmd,

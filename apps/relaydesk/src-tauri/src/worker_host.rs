@@ -26,15 +26,26 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use relay_core::{init_script_direct, init_script_tunnel, inject_script, observer_script, partition_dir, picker_overlay_script, picker_remove_script, PickerStep, SiteDriverDetail};
+use relay_core::{init_script_direct, init_script_tunnel, inject_script, login_state_script, observer_script, partition_dir, picker_overlay_script, picker_remove_script, PickerStep, SiteDriverDetail};
 use tauri::webview::{Webview, WebviewBuilder};
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Position, Rect, Size, WebviewUrl};
 
 /// Live worker webviews, keyed by account id.
 pub type WorkerWebviews = Mutex<HashMap<String, Webview>>;
 
-/// Drawer width in logical pixels (DESIGN.md §5.4: 520–640px).
-const DRAWER_WIDTH: f64 = 600.0;
+/// Account-view bounds in logical pixels, as reported by the React
+/// account drawer (relative to the main window). The drawer reserves
+/// a control panel above the provider page — header, status, close
+/// and picker controls — and reports only the remaining placeholder
+/// rect, so the native webview (which always renders above HTML)
+/// never covers the drawer's own controls.
+#[derive(Debug, Clone, Copy)]
+pub struct AccountViewBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
 
 /// Open (or focus, if already open) the account view for one worker.
 /// Returns `"opened"` or `"already-open"`.
@@ -42,6 +53,7 @@ const DRAWER_WIDTH: f64 = 600.0;
 /// `proxy_url` is the live tunnel's SOCKS5 URL for tunnel workers
 /// (`Some("socks5://127.0.0.1:<port>")`) and `None` for direct workers.
 /// `block_heavy_media` selects the direct-mode media blocker only.
+/// `bounds` is the drawer placeholder rect the webview must occupy.
 pub fn open_account_view(
     app: &AppHandle,
     webviews: &WorkerWebviews,
@@ -49,12 +61,14 @@ pub fn open_account_view(
     driver: &SiteDriverDetail,
     proxy_url: Option<&str>,
     block_heavy_media: bool,
+    bounds: &AccountViewBounds,
 ) -> Result<String, String> {
     if webviews
         .lock()
         .map_err(|e| e.to_string())?
         .contains_key(&worker.id)
     {
+        set_account_view_bounds(webviews, &worker.id, bounds)?;
         return Ok("already-open".to_string());
     }
     if worker.network_mode == "tunnel" && proxy_url.is_none() {
@@ -65,11 +79,6 @@ pub fn open_account_view(
         );
     }
     let window = app.get_window("main").ok_or("Main window not found")?;
-    let size = window.inner_size().map_err(|e| e.to_string())?;
-    let scale = window.scale_factor().map_err(|e| e.to_string())?;
-    let width = size.width as f64 / scale;
-    let height = size.height as f64 / scale;
-    let x = (width - DRAWER_WIDTH).max(0.0);
     let url: tauri::Url = driver
         .default_url
         .parse()
@@ -99,8 +108,8 @@ pub fn open_account_view(
     let webview = window
         .add_child(
             builder,
-            LogicalPosition::new(x, 0.0),
-            LogicalSize::new(DRAWER_WIDTH, height),
+            LogicalPosition::new(bounds.x, bounds.y),
+            LogicalSize::new(bounds.width, bounds.height),
         )
         .map_err(|e| e.to_string())?;
     webviews
@@ -108,6 +117,44 @@ pub fn open_account_view(
         .map_err(|e| e.to_string())?
         .insert(worker.id.clone(), webview);
     Ok("opened".to_string())
+}
+
+/// Reposition an open account view to the bounds the React drawer
+/// reports (window resize, control panel height change, …). No-op
+/// when the view is not open.
+pub fn set_account_view_bounds(
+    webviews: &WorkerWebviews,
+    account_id: &str,
+    bounds: &AccountViewBounds,
+) -> Result<(), String> {
+    let map = webviews.lock().map_err(|e| e.to_string())?;
+    let Some(webview) = map.get(account_id) else {
+        return Ok(());
+    };
+    webview
+        .set_bounds(Rect {
+            position: Position::Logical(LogicalPosition::new(bounds.x, bounds.y)),
+            size: Size::Logical(LogicalSize::new(bounds.width, bounds.height)),
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Eval the one-shot login-state probe in an open account view.
+/// Returns `false` when the view is closed, so the host poller knows
+/// to stop; the probe itself reports through the
+/// `worker_report_login_state` command.
+pub fn probe_login_state(
+    webviews: &WorkerWebviews,
+    account_id: &str,
+    driver: &SiteDriverDetail,
+) -> bool {
+    let Ok(map) = webviews.lock() else {
+        return false;
+    };
+    let Some(webview) = map.get(account_id) else {
+        return false;
+    };
+    webview.eval(login_state_script(driver, account_id)).is_ok()
 }
 
 /// Close the account view for one worker, if it is open.
