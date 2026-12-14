@@ -11,6 +11,12 @@ const MIGRATION_001: &str = include_str!("../../../migrations/001_init.sql");
 /// tunnel profile has a stored secret (`secret_state`).
 const MIGRATION_002: &str = include_str!("../../../migrations/002_tunnel_secret_state.sql");
 
+/// 2026-12-14: `migrations/003_muse_submit_selector.sql` — gives the
+/// builtin Muse driver a send-button selector so prompt injection
+/// clicks instead of relying on synthetic Enter alone.
+const MIGRATION_003: &str =
+    include_str!("../../../migrations/003_muse_submit_selector.sql");
+
 /// Open (creating if needed) the RelayDesk database with the DATABASE.md
 /// §1.3 pragmas: WAL journal, synchronous NORMAL, foreign keys on.
 pub fn open_db(path: &std::path::Path) -> Result<Connection> {
@@ -33,15 +39,20 @@ pub fn open_db(path: &std::path::Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Apply `migrations/001_init.sql` and `002_tunnel_secret_state.sql`.
-/// Idempotent: 001 uses `CREATE TABLE IF NOT EXISTS` / `INSERT OR
-/// IGNORE`; 002 is applied once, tracked by `PRAGMA user_version`.
+/// Apply `migrations/001_init.sql`, `002_tunnel_secret_state.sql`, and
+/// `003_muse_submit_selector.sql`. Idempotent: 001 uses `CREATE TABLE
+/// IF NOT EXISTS` / `INSERT OR IGNORE`; 002 and 003 are applied once,
+/// tracked by `PRAGMA user_version`.
 pub fn apply_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(MIGRATION_001)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version < 2 {
         conn.execute_batch(MIGRATION_002)?;
         conn.execute_batch("PRAGMA user_version = 2")?;
+    }
+    if version < 3 {
+        conn.execute_batch(MIGRATION_003)?;
+        conn.execute_batch("PRAGMA user_version = 3")?;
     }
     Ok(())
 }
@@ -317,12 +328,21 @@ mod tests {
     fn migration_002_adds_secret_state_default_missing() {
         let (_dir, conn) = test_db();
         apply_migrations(&conn).unwrap();
-        // user_version tracks the 002 application (idempotent re-run
-        // must not re-run the ALTER TABLE).
+        // user_version tracks the 002/003 application (idempotent
+        // re-run must not re-run the ALTER TABLE).
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
+        // 003 gave the builtin Muse driver a send-button selector.
+        let submit: Option<String> = conn
+            .query_row(
+                "SELECT submit_selector FROM site_drivers WHERE id = 'muse'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(submit.is_some_and(|s| s.contains("aria-label")));
         let state: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='tunnel_profiles'",
@@ -350,7 +370,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2, "re-running migrations must not re-apply 002");
+        assert_eq!(version, 3, "re-running migrations must not re-apply 002/003");
     }
 
     #[test]

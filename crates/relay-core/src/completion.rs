@@ -70,6 +70,17 @@ impl CompletionTracker {
             self.last_hrefs = obs.hrefs.clone();
             return false;
         }
+        // Empty text never completes. A driver whose message selector
+        // matches nothing on the provider page would otherwise report
+        // empty-but-stable text and finish the job with an empty reply
+        // (first real-device test, 2026-12-14). The host's reply
+        // timeout fails such a job honestly instead.
+        if obs.text.trim().is_empty() {
+            self.stable_since_ms = None;
+            self.last_text = Some(obs.text.clone());
+            self.last_hrefs = obs.hrefs.clone();
+            return false;
+        }
         let changed = self.last_text.as_deref() != Some(obs.text.as_str())
             || self.last_hrefs != obs.hrefs;
         if changed {
@@ -176,6 +187,20 @@ mod tests {
         assert!(!t.observe(&obs(false, "hello"), 3499));
         assert!(t.observe(&obs(false, "hello"), 3500));
         assert!(t.is_complete());
+    }
+
+    #[test]
+    fn empty_text_never_completes() {
+        // A message selector that matches nothing reports empty text
+        // forever; that must not finish the job with an empty reply.
+        let mut t = CompletionTracker::new(2500);
+        assert!(!t.observe(&obs(false, ""), 1000));
+        assert!(!t.observe(&obs(false, ""), 100000));
+        assert!(!t.observe(&obs(false, "   "), 200000));
+        assert!(!t.is_complete());
+        // A real reply afterwards still completes normally.
+        assert!(!t.observe(&obs(false, "halo"), 201000));
+        assert!(t.observe(&obs(false, "halo"), 203500));
     }
 
     #[test]

@@ -180,42 +180,84 @@ pub fn init_script_smart() -> String {
 /// Build the prompt-injection script for one driver + prompt
 /// (DESIGN.md §3.4 step 1). The prompt and selectors are JSON-escaped so
 /// quotes and newlines in user text cannot break out of the script.
+///
+/// Hardened after the first real-device test (2026-12-14), where the
+/// prompt apparently never reached the provider chat:
+/// * a React-controlled `textarea`/`input` only accepts text through
+///   the native prototype value setter followed by a bubbling `input`
+///   event — `execCommand("insertText")` and plain `.value =` are both
+///   ignored by the framework's state tracking;
+/// * a `contenteditable` composer takes `execCommand("insertText")`;
+/// * submission clicks the driver's submit button when one is present
+///   and enabled, otherwise falls back to Enter key events;
+/// * if the composer still holds the prompt ~900 ms later (the send
+///   button often enables only after the framework state updates), the
+///   submit is retried once. If it still does not go through, the
+///   observer's reply timeout fails the job honestly instead of
+///   completing with an empty reply.
 pub fn inject_script(driver: &SiteDriverDetail, prompt: &str) -> String {
     let input_sel = serde_json::to_string(&driver.input_selector).unwrap_or_default();
     let prompt_json = serde_json::to_string(prompt).unwrap_or_default();
-    let submit = match &driver.submit_selector {
-        Some(sel) => {
-            let sel_json = serde_json::to_string(sel).unwrap_or_default();
-            format!(
-                "var btn = document.querySelector({sel_json}); \
-                 if (btn) {{ btn.click(); }} else {{ sendEnter(); }}"
-            )
-        }
-        None => "sendEnter();".to_string(),
+    let submit_sel = match &driver.submit_selector {
+        Some(sel) => serde_json::to_string(sel).unwrap_or_default(),
+        None => "null".to_string(),
     };
     format!(
         r#"(function () {{
-  var input = document.querySelector({input_sel});
+  var candidates = document.querySelectorAll({input_sel});
+  var input = null;
+  for (var i = 0; i < candidates.length; i++) {{
+    if (candidates[i].getClientRects().length) {{ input = candidates[i]; break; }}
+  }}
+  if (!input && candidates.length) input = candidates[0];
   if (!input) return "input-not-found";
-  input.focus();
   var text = {prompt_json};
-  try {{
+  var submitSelector = {submit_sel};
+  input.focus();
+  if (input.isContentEditable) {{
+    var sel = window.getSelection();
+    var range = document.createRange();
+    range.selectNodeContents(input);
+    sel.removeAllRanges();
+    sel.addRange(range);
     document.execCommand("insertText", false, text);
-  }} catch (e) {{
-    input.value = text;
+  }} else {{
+    var proto = input.tagName === "TEXTAREA"
+      ? window.HTMLTextAreaElement.prototype
+      : window.HTMLInputElement.prototype;
+    var setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+    setter.call(input, text);
+    input.dispatchEvent(new InputEvent("input", {{
+      bubbles: true, data: text, inputType: "insertText"
+    }}));
   }}
-  input.dispatchEvent(new InputEvent("input", {{ bubbles: true, data: text }}));
-  function sendEnter() {{
-    input.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", bubbles: true, cancelable: true }}));
-    input.dispatchEvent(new KeyboardEvent("keypress", {{ key: "Enter", code: "Enter", bubbles: true, cancelable: true }}));
+  function composerText() {{
+    return input.isContentEditable
+      ? (input.innerText || "")
+      : (input.value || "");
   }}
-  {submit}
+  function submit() {{
+    if (submitSelector) {{
+      var btn = document.querySelector(submitSelector);
+      if (btn && !btn.disabled) {{ btn.click(); return; }}
+    }}
+    ["keydown", "keypress", "keyup"].forEach(function (type) {{
+      input.dispatchEvent(new KeyboardEvent(type, {{
+        key: "Enter", code: "Enter", keyCode: 13, which: 13,
+        bubbles: true, cancelable: true
+      }}));
+    }});
+  }}
+  submit();
+  setTimeout(function () {{
+    if (composerText().indexOf(text) !== -1) submit();
+  }}, 900);
   return "injected";
 }})();
 "#,
         input_sel = input_sel,
         prompt_json = prompt_json,
-        submit = submit
+        submit_sel = submit_sel
     )
 }
 
@@ -225,6 +267,16 @@ pub fn inject_script(driver: &SiteDriverDetail, prompt: &str) -> String {
 /// `CompletionTracker` decides completion. The observer stops itself
 /// once Rust reports the reply complete (the command answers
 /// `{ completed: true }`).
+///
+/// Baseline guard (2026-12-14 real-device fix): the script snapshots
+/// the message count and latest text when it starts, and only reports
+/// once something is actually new — a further message node, or
+/// non-empty text that differs from the baseline. Before this, a
+/// driver whose message selector matched nothing reported empty text
+/// every poll, and empty-but-stable text completed the job with an
+/// empty reply. Rust additionally refuses to complete on empty text
+/// and fails the job on a reply timeout, so a prompt that never
+/// reached the provider surfaces as an honest failure.
 pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &str) -> String {
     let msg_sel = serde_json::to_string(&driver.message_selector).unwrap_or_default();
     let gen_sel = match &driver.generating_indicator_selector {
@@ -239,16 +291,30 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
   var generatingSelector = {gen_sel};
   var accountId = {account_json};
   var queueId = {queue_json};
+  function snapshot() {{
+    var nodes = document.querySelectorAll(messageSelector);
+    var last = nodes.length ? nodes[nodes.length - 1] : null;
+    return {{
+      count: nodes.length,
+      last: last,
+      text: last ? (last.innerText || "") : ""
+    }};
+  }}
+  var baseline = snapshot();
+  var polls = 0;
   var timer = setInterval(function () {{
+    polls += 1;
+    if (polls > 480) {{ clearInterval(timer); return; }}
     var generating = generatingSelector
       ? !!document.querySelector(generatingSelector)
       : false;
-    var nodes = document.querySelectorAll(messageSelector);
-    var last = nodes.length ? nodes[nodes.length - 1] : null;
-    var text = last ? (last.innerText || "") : "";
+    var now = snapshot();
+    var isNew = now.count > baseline.count ||
+      (now.text.trim() !== "" && now.text !== baseline.text);
+    if (!isNew && !generating) return;
     var hrefs = [];
-    if (last) {{
-      last.querySelectorAll("a[href]").forEach(function (a) {{
+    if (now.last) {{
+      now.last.querySelectorAll("a[href]").forEach(function (a) {{
         if (a.href) hrefs.push(a.href);
       }});
     }}
@@ -258,8 +324,9 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
           account_id: accountId,
           queue_id: queueId,
           generating: generating,
-          text: text,
-          hrefs: hrefs
+          text: now.text,
+          hrefs: hrefs,
+          message_count: now.count
         }}
       }}).then(function (res) {{
         if (res && res.completed) clearInterval(timer);
@@ -370,6 +437,9 @@ mod tests {
         assert!(s.contains("say \\\"hi\\\"\\nnew line"));
         assert!(s.contains("execCommand"));
         assert!(s.contains("InputEvent"));
+        // React-controlled inputs need the native prototype setter.
+        assert!(s.contains("HTMLTextAreaElement.prototype"));
+        assert!(s.contains("getOwnPropertyDescriptor"));
     }
 
     #[test]
@@ -377,8 +447,9 @@ mod tests {
         let mut d = driver();
         d.submit_selector = None;
         let s = inject_script(&d, "hello");
-        assert!(s.contains("sendEnter"));
-        assert!(!s.contains("btn.click"));
+        assert!(s.contains("submitSelector = null"));
+        assert!(s.contains("KeyboardEvent"));
+        assert!(s.contains("\"Enter\""));
     }
 
     #[test]
@@ -393,6 +464,9 @@ mod tests {
         assert!(s.contains("acc-1"));
         assert!(s.contains("q-1"));
         assert!(s.contains("clearInterval"));
+        // Baseline guard: only new replies are reported.
+        assert!(s.contains("baseline"));
+        assert!(s.contains("message_count"));
     }
 
     #[test]
