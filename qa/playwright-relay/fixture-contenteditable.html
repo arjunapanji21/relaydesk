@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Fixture: contenteditable composer chat</title></head>
+<body>
+  <!--
+    Simulates a contenteditable composer (Claude/Gemini style) with a
+    "Send message" button and a stop button while generating.
+    Assistant replies stream into .font-claude-message nodes.
+  -->
+  <main id="chat">
+    <div class="font-claude-message">Balasan lama.</div>
+  </main>
+  <div id="composer" contenteditable="true" aria-label="Write a message"></div>
+  <button id="send" aria-label="Send message">Send</button>
+
+  <script>
+    const composer = document.getElementById('composer');
+    const btn = document.getElementById('send');
+    const chat = document.getElementById('chat');
+    btn.addEventListener('click', () => {
+      const text = composer.innerText.trim();
+      if (!text) return;
+      composer.innerText = '';
+      const stop = document.createElement('button');
+      stop.setAttribute('aria-label', 'Stop response');
+      stop.textContent = 'Stop';
+      document.body.appendChild(stop);
+      const reply = document.createElement('div');
+      reply.className = 'font-claude-message';
+      chat.appendChild(reply);
+      const words = ['Siap,', 'prompt', 'diterima', 'dan', 'dibalas.'];
+      let i = 0;
+      const timer = setInterval(() => {
+        reply.textContent = words.slice(0, ++i).join(' ');
+        if (i >= words.length) {
+          clearInterval(timer);
+          stop.remove();
+        }
+      }, 250);
+    });
+  </script>
+</body>
+</html>

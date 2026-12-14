@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Fixture: React-like controlled textarea chat</title></head>
+<body>
+  <!--
+    Simulates a React-controlled composer (ChatGPT/Muse style):
+    - the framework tracks the textarea value through an instance
+      descriptor; plain `el.value = text` updates the tracker, so the
+      following `input` event looks like "no change" and state stays
+      empty (send button stays disabled);
+    - the native prototype setter bypasses the tracker, so the
+      `input` event registers a real change and state updates.
+    Sending appends a user message and streams an assistant reply in
+    an <article data-message-author="assistant"> node.
+  -->
+  <main id="chat">
+    <article data-message-author="assistant">Balasan lama yang sudah ada sebelum prompt dikirim.</article>
+  </main>
+  <textarea id="composer" placeholder="Message…"></textarea>
+  <button id="send" aria-label="Send message" disabled>Send</button>
+
+  <script>
+    const ta = document.getElementById('composer');
+    const btn = document.getElementById('send');
+    const chat = document.getElementById('chat');
+    const protoDesc = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype, 'value');
+    let tracked = '';
+    let state = '';
+    Object.defineProperty(ta, 'value', {
+      get() { return protoDesc.get.call(this); },
+      set(v) { tracked = v; protoDesc.set.call(this, v); },
+    });
+    ta.addEventListener('input', () => {
+      if (ta.value !== tracked) {
+        tracked = ta.value;
+        state = ta.value;
+        btn.disabled = !state.trim();
+      }
+    });
+    btn.addEventListener('click', () => {
+      if (!state.trim()) return;
+      const user = document.createElement('article');
+      user.setAttribute('data-message-author', 'user');
+      user.textContent = state;
+      chat.appendChild(user);
+      state = '';
+      tracked = '';
+      protoDesc.set.call(ta, '');
+      btn.disabled = true;
+      const reply = document.createElement('article');
+      reply.setAttribute('data-message-author', 'assistant');
+      chat.appendChild(reply);
+      const words = ['Halo', 'Arjuna,', 'ini', 'balasan', 'baru', 'dari', 'fixture.'];
+      let i = 0;
+      const timer = setInterval(() => {
+        reply.textContent = words.slice(0, ++i).join(' ');
+        if (i >= words.length) clearInterval(timer);
+      }, 250);
+    });
+  </script>
+</body>
+</html>

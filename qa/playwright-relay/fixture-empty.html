@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Fixture: selector mismatch (no message nodes)</title></head>
+<body>
+  <!--
+    Simulates the 2026-12-14 failure: the composer exists and accepts
+    text, but no element on the page matches the driver's message
+    selector, and sending produces no reply node. The observer must
+    report NOTHING (baseline guard) so Rust never completes the job
+    with an empty reply; the reply timeout fails it honestly.
+  -->
+  <main id="chat"><p>Chat UI with markup the driver does not know.</p></main>
+  <textarea id="composer" placeholder="Message…"></textarea>
+  <button id="send" aria-label="Send message">Send</button>
+  <script>
+    document.getElementById('send').addEventListener('click', () => {
+      document.getElementById('composer').value = '';
+    });
+  </script>
+</body>
+</html>
