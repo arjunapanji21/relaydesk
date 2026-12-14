@@ -299,7 +299,7 @@ export default function App() {
         setSendInfo(`Blocked — ${reasons}. Fix the tunnel, then send again.`);
       } else if (result.targets.every((t) => t.execution === "awaiting_webview")) {
         setSendInfo(
-          "Queued — open the account view and sign in so the worker can run it.",
+          "Queued — the worker is not signed in yet. Open its account view and sign in; queued prompts then run automatically, even with the drawer closed.",
         );
       } else if (result.targets.some((t) => t.execution === "injected")) {
         setSendInfo(`Sent to ${result.targets.map((t) => `@${t.alias}`).join(", ")}.`);
