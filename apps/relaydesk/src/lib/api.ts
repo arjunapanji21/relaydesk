@@ -303,12 +303,22 @@ export function setWorkerStatus(
   return invoke<Worker>("set_worker_status_cmd", { accountId, status });
 }
 
-export function openAccountView(accountId: string): Promise<string> {
-  return invoke<string>("open_account_view_cmd", { accountId });
+export function openAccountView(
+  accountId: string,
+  bounds: Viewport,
+): Promise<string> {
+  return invoke<string>("open_account_view_cmd", { accountId, bounds });
 }
 
 export function closeAccountView(accountId: string): Promise<void> {
   return invoke<void>("close_account_view_cmd", { accountId });
+}
+
+export function setAccountViewBounds(
+  accountId: string,
+  bounds: Viewport,
+): Promise<void> {
+  return invoke<void>("set_account_view_bounds_cmd", { accountId, bounds });
 }
 
 // ---------------------------------------------------------------------------
