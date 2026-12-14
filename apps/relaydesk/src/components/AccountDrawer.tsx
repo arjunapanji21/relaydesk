@@ -206,7 +206,7 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
       await closeAccountView(worker.id);
       viewOpenRef.current = false;
       setViewOpen(false);
-    }, "Account view closed.");
+    }, "Account view hidden — the worker keeps running in the background.");
 
   const closeDrawer = () => {
     if (viewOpenRef.current) {
@@ -294,7 +294,7 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
             className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-3 py-2 text-[14px] font-medium text-white disabled:opacity-60"
           >
             {viewOpen ? <EyeOff size={16} strokeWidth={1.5} /> : <Eye size={16} strokeWidth={1.5} />}
-            {viewOpen ? "Close account view" : "Open account view"}
+            {viewOpen ? "Hide account view" : "Open account view"}
           </button>
           <button
             type="button"
