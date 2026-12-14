@@ -68,7 +68,13 @@ pub fn open_account_view(
         .map_err(|e| e.to_string())?
         .contains_key(&worker.id)
     {
+        // Already live (visible in the drawer or hidden in the
+        // background): move it into the drawer placeholder and show it.
         set_account_view_bounds(webviews, &worker.id, bounds)?;
+        let map = webviews.lock().map_err(|e| e.to_string())?;
+        if let Some(webview) = map.get(&worker.id) {
+            webview.show().map_err(|e| e.to_string())?;
+        }
         return Ok("already-open".to_string());
     }
     if worker.network_mode == "tunnel" && proxy_url.is_none() {
@@ -157,7 +163,64 @@ pub fn probe_login_state(
     webview.eval(login_state_script(driver, account_id)).is_ok()
 }
 
-/// Close the account view for one worker, if it is open.
+/// Hide the account view without destroying the webview. The worker
+/// stays signed in and keeps executing queued jobs in the background;
+/// reopening the drawer shows the same live page again. (Before the
+/// 2026-12-14 fix, closing the drawer destroyed the webview, so any
+/// prompt sent with the drawer closed queued forever.)
+pub fn hide_account_view(webviews: &WorkerWebviews, account_id: &str) -> Result<(), String> {
+    let map = webviews.lock().map_err(|e| e.to_string())?;
+    if let Some(webview) = map.get(account_id) {
+        webview.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Spawn a worker webview hidden in the background (offscreen, then
+/// hidden) so a signed-in worker can execute queued jobs without the
+/// drawer ever being opened this session. Returns `"opened"`,
+/// `"already-open"`, or an error (e.g. tunnel worker without a live
+/// tunnel — fail-closed, same as the visible path).
+pub fn open_account_view_hidden(
+    app: &AppHandle,
+    webviews: &WorkerWebviews,
+    worker: &relay_core::Worker,
+    driver: &SiteDriverDetail,
+    proxy_url: Option<&str>,
+    block_heavy_media: bool,
+) -> Result<String, String> {
+    if webviews
+        .lock()
+        .map_err(|e| e.to_string())?
+        .contains_key(&worker.id)
+    {
+        return Ok("already-open".to_string());
+    }
+    // A real size keeps the provider layout sane; the position is
+    // offscreen and the webview is hidden right after creation.
+    let bounds = AccountViewBounds {
+        x: -2400.0,
+        y: 0.0,
+        width: 1200.0,
+        height: 800.0,
+    };
+    let result = open_account_view(
+        app,
+        webviews,
+        worker,
+        driver,
+        proxy_url,
+        block_heavy_media,
+        &bounds,
+    )?;
+    if result == "opened" {
+        hide_account_view(webviews, &worker.id)?;
+    }
+    Ok(result)
+}
+
+/// Close (destroy) the account view for one worker, if it is open.
+/// Used when the worker is put to sleep; the drawer close only hides.
 pub fn close_account_view(webviews: &WorkerWebviews, account_id: &str) -> Result<(), String> {
     let webview = webviews
         .lock()

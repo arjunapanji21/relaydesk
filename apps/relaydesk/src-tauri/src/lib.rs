@@ -68,8 +68,13 @@ struct AppState {
     webviews: WorkerWebviews,
     /// Live browser-tab webviews, keyed by tab id (browser_host.rs).
     browser_webviews: BrowserWebviews,
-    /// In-flight completion trackers, keyed by queue item id.
-    trackers: Mutex<HashMap<String, CompletionTracker>>,
+    /// In-flight completion trackers, keyed by queue item id, with the
+    /// epoch-ms the job started (reply timeout).
+    trackers: Mutex<HashMap<String, (CompletionTracker, i64)>>,
+    /// App handle captured at setup, so background paths (dispatch,
+    /// login poller) can spawn hidden worker webviews without a
+    /// command context.
+    app_handle: Mutex<Option<AppHandle>>,
     /// Live tunnel runtime: sidecar child, session, kill switch,
     /// Smart proxy state (tunnel_host.rs).
     tunnel: TunnelRuntime,
@@ -114,6 +119,8 @@ struct ReportPayload {
     generating: bool,
     text: String,
     hrefs: Vec<String>,
+    #[serde(default)]
+    message_count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -193,9 +200,86 @@ fn list_queue_cmd(state: State<'_, AppState>) -> Result<Vec<QueueItem>, String> 
     list_queue(&db).map_err(|e| e.to_string())
 }
 
-/// Try to start the oldest pending job for one worker, if its webview is
-/// open and the worker is signed in (`idle`). Returns the started queue
-/// id, or `None` when nothing could start (no webview, not signed in,
+/// What `ensure_worker_webview` found or did.
+enum WebviewReady {
+    /// A live webview already existed (drawer or background).
+    Existed,
+    /// A hidden background webview was just spawned; its page is
+    /// still loading, so execution waits for the login probe to
+    /// observe the signed-in chat input.
+    Spawned,
+    /// No webview could be provided (no app handle yet, tunnel
+    /// worker without a live tunnel, …).
+    Unavailable,
+}
+
+/// Make sure a worker has a live webview, spawning a hidden background
+/// one when needed. This is what lets a signed-in worker execute
+/// queued jobs with the account drawer closed — before the
+/// 2026-12-14 fix, closing the drawer destroyed the webview and
+/// prompts queued forever.
+fn ensure_worker_webview(state: &AppState, account_id: &str) -> WebviewReady {
+    let exists = state
+        .webviews
+        .lock()
+        .map(|m| m.contains_key(account_id))
+        .unwrap_or(false);
+    if exists {
+        return WebviewReady::Existed;
+    }
+    let app = match state.app_handle.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => None,
+    };
+    let Some(app) = app else {
+        return WebviewReady::Unavailable;
+    };
+    let (worker, driver, proxy_url, block_heavy_media) = {
+        let Ok(db) = lock_db(state) else {
+            return WebviewReady::Unavailable;
+        };
+        let Ok(Some(worker)) = get_worker(&db, account_id) else {
+            return WebviewReady::Unavailable;
+        };
+        let Ok(Some(driver)) = get_driver_detail(&db, &worker.driver_id) else {
+            return WebviewReady::Unavailable;
+        };
+        let routing = list_worker_routing(&db).unwrap_or_default();
+        let route = routing.iter().find(|w| w.account_id == account_id);
+        let proxy_url = route
+            .and_then(|r| r.tunnel_profile_id.as_deref())
+            .and_then(|profile_id| state.tunnel.proxy_url_for_profile(profile_id));
+        let block_heavy_media = route.map(|r| r.block_heavy_media).unwrap_or(true);
+        (worker, driver, proxy_url, block_heavy_media)
+    };
+    match worker_host::open_account_view_hidden(
+        &app,
+        &state.webviews,
+        &worker,
+        &driver,
+        proxy_url.as_deref(),
+        block_heavy_media,
+    ) {
+        Ok(result) => {
+            if result == "opened" {
+                spawn_login_state_poller(app, account_id.to_string());
+                WebviewReady::Spawned
+            } else {
+                WebviewReady::Existed
+            }
+        }
+        Err(e) => {
+            eprintln!("RelayDesk background webview for {account_id} unavailable: {e}");
+            WebviewReady::Unavailable
+        }
+    }
+}
+
+/// Try to start the oldest pending job for one worker, if the worker
+/// is signed in (`idle`). The worker's webview is spawned hidden in
+/// the background when it does not exist yet, so the account drawer
+/// does not need to be open. Returns the started queue id, or `None`
+/// when nothing could start (not signed in, page still loading,
 /// already running, or nothing pending). An injection failure cancels
 /// that queue item so it never blocks the FIFO.
 ///
@@ -207,14 +291,6 @@ fn try_execute_next(
     state: &AppState,
     account_id: &str,
 ) -> Result<Option<String>, String> {
-    let has_webview = state
-        .webviews
-        .lock()
-        .map_err(|e| e.to_string())?
-        .contains_key(account_id);
-    if !has_webview {
-        return Ok(None);
-    }
     {
         let db = lock_db(state)?;
         let worker = get_worker(&db, account_id).map_err(|e| e.to_string())?;
@@ -222,6 +298,12 @@ fn try_execute_next(
             Some(w) if w.status == "idle" => {}
             _ => return Ok(None),
         }
+    }
+    match ensure_worker_webview(state, account_id) {
+        WebviewReady::Existed => {}
+        // Just spawned (page loading) or unavailable: the login probe
+        // re-enters here once the signed-in input is observed.
+        WebviewReady::Spawned | WebviewReady::Unavailable => return Ok(None),
     }
     let item = {
         let db = lock_db(&state)?;
@@ -650,12 +732,15 @@ fn worker_report_login_state(
         }
         next
     };
-    if let Some(status) = next_status {
+    if next_status.is_some() {
         broadcast_worker_status(&app, &payload.account_id);
-        if status == "idle" {
-            // Sign-in detected: release queued jobs immediately.
-            let _ = try_execute_next(&state, &payload.account_id);
-        }
+    }
+    if payload.signed_in && !payload.login_form {
+        // Signed-in page observed: release queued jobs. This also
+        // covers a just-spawned background webview whose worker was
+        // already `idle` (no status transition) — execution waited
+        // for the page to load and prove the session.
+        let _ = try_execute_next(&state, &payload.account_id);
     }
     Ok(())
 }
@@ -671,9 +756,12 @@ fn set_account_view_bounds_cmd(
     worker_host::set_account_view_bounds(&state.webviews, &account_id, &bounds.into())
 }
 
+/// Hide the account view (drawer close). The webview stays alive in
+/// the background so the worker keeps executing queued jobs; putting
+/// the worker to sleep is what destroys it.
 #[tauri::command]
 fn close_account_view_cmd(state: State<'_, AppState>, account_id: String) -> Result<(), String> {
-    worker_host::close_account_view(&state.webviews, &account_id)
+    worker_host::hide_account_view(&state.webviews, &account_id)
 }
 
 /// Completion observation from a worker webview's observer script
@@ -727,20 +815,44 @@ fn worker_report_result(
             .map(|d| d.stability_ms)
             .unwrap_or(2500)
     };
-    let completed = {
+    // Reply timeout: a prompt that never reached the provider chat
+    // (injection ignored, selector mismatch) must fail honestly
+    // instead of running forever or completing with an empty reply.
+    const REPLY_TIMEOUT_MS: i64 = 180_000;
+    let (completed, timed_out) = {
         let mut trackers = state.trackers.lock().map_err(|e| e.to_string())?;
-        let tracker = trackers
+        let (tracker, started_ms) = trackers
             .entry(payload.queue_id.clone())
-            .or_insert_with(|| CompletionTracker::new(stability_ms));
-        tracker.observe(
+            .or_insert_with(|| (CompletionTracker::new(stability_ms), now_ms()));
+        let done = tracker.observe(
             &Observation {
                 generating: payload.generating,
                 text: payload.text.clone(),
                 hrefs: payload.hrefs.clone(),
             },
             now_ms(),
-        )
+        );
+        (done, !done && now_ms() - *started_ms > REPLY_TIMEOUT_MS)
     };
+    if timed_out {
+        eprintln!(
+            "RelayDesk reply timeout for {} (queue {}, {} message nodes seen)",
+            payload.account_id, payload.queue_id, payload.message_count
+        );
+        {
+            let db = lock_db(&state)?;
+            let _ = fail_queue_item(&db, &payload.queue_id, "reply_timeout");
+        }
+        broadcast_worker_status(&app, &payload.account_id);
+        state
+            .trackers
+            .lock()
+            .map_err(|e| e.to_string())?
+            .remove(&payload.queue_id);
+        let _ = try_execute_next(&state, &payload.account_id);
+        // Tell the observer to stop polling this job.
+        return Ok(ReportOutcome { completed: true });
+    }
     if completed {
         let urls = merge_extracted_urls(&payload.text, &payload.hrefs);
         let completed_message = {
@@ -1642,6 +1754,7 @@ pub fn run() {
                 webviews: WorkerWebviews::new(HashMap::new()),
                 browser_webviews: BrowserWebviews::new(HashMap::new()),
                 trackers: Mutex::new(HashMap::new()),
+                app_handle: Mutex::new(Some(app.handle().clone())),
                 tunnel: TunnelRuntime::new(smart_state, smart_port),
                 bridge: bridge_runtime,
                 picker: Mutex::new(HashMap::new()),
