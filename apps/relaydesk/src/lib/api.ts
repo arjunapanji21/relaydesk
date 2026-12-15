@@ -184,6 +184,7 @@ export interface WorkerDiag {
   input_found: boolean;
   submit_action: string;
   composer_cleared: boolean;
+  detail: string;
   at_ms: number;
 }
 
