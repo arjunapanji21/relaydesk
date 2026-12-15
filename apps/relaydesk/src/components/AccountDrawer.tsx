@@ -366,7 +366,10 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
           <p className="mt-1.5 text-[13px] leading-relaxed text-text-secondary">
             Click the provider page&apos;s chat input, send button, streaming
             indicator, and reply bubble to record custom selectors for this
-            worker — no code editing. Requires the account view open.
+            worker — no code editing. Calibration clicks only record the
+            element; they never send a message. Requires the account view
+            open. Tip: type a few characters first so the send button
+            appears, then start calibration.
           </p>
           {picker?.active && picker.current_label && (
             <p className="mt-2 rounded-lg bg-accent/10 px-3 py-2 text-[13px] text-accent">
