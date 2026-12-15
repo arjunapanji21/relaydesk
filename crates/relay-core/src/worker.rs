@@ -211,6 +211,16 @@ pub fn init_script_smart() -> String {
 /// `[role=button]` near the composer, submission retries for ~2.5 s
 /// while the button enables, and the diagnostic lists the candidate
 /// buttons it saw.
+///
+/// Round 5 (same day, diag read "fill=native-setter,
+/// buttons=[Attach file], div.backdrop-blur"): on macOS the worker
+/// webview is WKWebView, where execCommand did not take in the
+/// hidden view, and muse.ai renders its send button only once
+/// framework state holds text. Fill is now a checked chain
+/// (execCommand, setRangeText + beforeinput/input, native setter +
+/// events), Enter carries forced keyCode/which for WebKit, and the
+/// heuristic also scans the whole document positionally for a
+/// portal-rendered send button.
 pub fn inject_script(
     driver: &SiteDriverDetail,
     prompt: &str,
@@ -257,38 +267,72 @@ pub fn inject_script(
       ? (input.innerText || "")
       : (input.value || "");
   }}
-  // Fill the composer. execCommand("insertText") goes through the
-  // browser's real editing pipeline: it fires trusted beforeinput/
-  // input events that frameworks recognise, which enables the send
-  // button. The native-setter path (round 2) set the value but the
-  // synthetic InputEvent was untrusted — on muse.ai the send button
-  // stayed disabled/absent and Enter did nothing (2026-12-15 diag:
-  // "enter-retry, composer still holds the prompt"). Native setter
-  // remains as fallback when execCommand does not take.
+  // Fill the composer so the page framework registers the text as
+  // typed. Round 4 diag on Arjuna's Mac (WKWebView, not Chromium):
+  // "fill=native-setter, buttons=[Attach file], div.backdrop-blur" —
+  // execCommand("insertText") did not take in the hidden WKWebView,
+  // the native-setter value never reached framework state, and
+  // muse.ai only renders its send button once state holds text, so
+  // there was no button to click and synthetic Enter did nothing.
+  // Chain: focus + select-all + execCommand; then setRangeText with
+  // a beforeinput/input pair shaped like real typing; then the
+  // native setter with beforeinput/input/change. Each step checks
+  // the DOM value before falling through.
   input.focus();
-  var fillMethod = "execCommand";
+  var fillMethod = "none";
+  function fireInputEvents() {{
+    try {{
+      input.dispatchEvent(new InputEvent("beforeinput", {{
+        bubbles: true, cancelable: true, composed: true,
+        data: text, inputType: "insertText"
+      }}));
+    }} catch (e) {{}}
+    input.dispatchEvent(new InputEvent("input", {{
+      bubbles: true, composed: true, data: text, inputType: "insertText"
+    }}));
+    input.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }}
   if (input.isContentEditable) {{
     var sel = window.getSelection();
     var range = document.createRange();
     range.selectNodeContents(input);
     sel.removeAllRanges();
     sel.addRange(range);
-    document.execCommand("insertText", false, text);
+    if (document.execCommand("insertText", false, text)) {{
+      fillMethod = "execCommand";
+    }} else {{
+      input.textContent = text;
+      fireInputEvents();
+      fillMethod = "textContent+events";
+    }}
   }} else {{
-    try {{ input.select(); }} catch (e) {{}}
+    try {{
+      input.focus();
+      input.setSelectionRange(0, input.value.length);
+    }} catch (e) {{}}
     var inserted = false;
     try {{ inserted = document.execCommand("insertText", false, text); }} catch (e) {{}}
-    if (!inserted || composerText() !== text) {{
-      fillMethod = "native-setter";
-      var proto = input.tagName === "TEXTAREA"
-        ? window.HTMLTextAreaElement.prototype
-        : window.HTMLInputElement.prototype;
-      var setter = Object.getOwnPropertyDescriptor(proto, "value").set;
-      setter.call(input, text);
-      input.dispatchEvent(new InputEvent("input", {{
-        bubbles: true, data: text, inputType: "insertText"
-      }}));
-      input.dispatchEvent(new Event("change", {{ bubbles: true }}));
+    if (inserted && composerText() === text) {{
+      fillMethod = "execCommand";
+    }} else {{
+      // setRangeText replaces the selection through the editing API;
+      // paired with beforeinput/input it is the closest synthetic
+      // equivalent of typing in WKWebView.
+      try {{
+        input.setRangeText(text, 0, input.value.length, "end");
+      }} catch (e) {{}}
+      if (composerText() === text) {{
+        fireInputEvents();
+        fillMethod = "setRangeText+events";
+      }} else {{
+        var proto = input.tagName === "TEXTAREA"
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+        var setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+        setter.call(input, text);
+        fireInputEvents();
+        fillMethod = "native-setter+events";
+      }}
     }}
   }}
   function usable(btn) {{
@@ -330,19 +374,60 @@ pub fn inject_script(
             btn.type === "submit") {{
           return btn;
         }}
+        // Never fall back to an attach/mic/emoji control: with the
+        // send button in a portal, Attach is the only ancestor
+        // button and clicking it does nothing (round 5 fixture).
+        if (label.indexOf("attach") !== -1 || label.indexOf("mic") !== -1 ||
+            label.indexOf("emoji") !== -1 || label.indexOf("voice") !== -1 ||
+            label.indexOf("upload") !== -1 || label.indexOf("file") !== -1 ||
+            (btn.textContent || "").trim() === "+") {{
+          continue;
+        }}
         lastUsable = btn;
       }}
       if (lastUsable && hops >= 1) return lastUsable;
       scope = scope.parentElement;
       hops++;
     }}
-    // Document-wide label search as a last resort.
+    // Document-wide scan: the send button may live in a portal
+    // outside the composer's ancestors (round 4 saw only an Attach
+    // button and a backdrop div near the composer). Collect every
+    // visible button-like element near the composer by position,
+    // record them for the diagnostic, then prefer a send/kirim
+    // label, else the rightmost icon-only button that is not an
+    // attach/mic/emoji control.
     var all = document.querySelectorAll('button, [role="button"]');
+    var near = [];
     for (var j = 0; j < all.length; j++) {{
-      var l = ((all[j].getAttribute("aria-label") || "")).toLowerCase();
-      if ((l.indexOf("send") !== -1 || l.indexOf("kirim") !== -1) &&
-          usable(all[j])) return all[j];
+      if (!all[j].getClientRects().length) continue;
+      if (!nearComposer(all[j])) continue;
+      near.push(all[j]);
+      if (seenButtons.indexOf(all[j]) === -1) seenButtons.push(all[j]);
     }}
+    var iconOnly = null;
+    for (var k = 0; k < near.length; k++) {{
+      var cand = near[k];
+      if (!usable(cand)) continue;
+      var lab = ((cand.getAttribute("aria-label") || "") + " " +
+        (cand.getAttribute("title") || "")).toLowerCase();
+      if (lab.indexOf("send") !== -1 || lab.indexOf("kirim") !== -1) {{
+        return cand;
+      }}
+      if (lab.indexOf("attach") !== -1 || lab.indexOf("mic") !== -1 ||
+          lab.indexOf("emoji") !== -1 || lab.indexOf("voice") !== -1 ||
+          lab.indexOf("upload") !== -1 || lab.indexOf("file") !== -1) {{
+        continue;
+      }}
+      var txt = (cand.textContent || "").trim();
+      if (txt.length <= 2) {{
+        if (!iconOnly ||
+            cand.getBoundingClientRect().left >
+              iconOnly.getBoundingClientRect().left) {{
+          iconOnly = cand;
+        }}
+      }}
+    }}
+    if (iconOnly) return iconOnly;
     return null;
   }}
   function submit() {{
@@ -353,10 +438,20 @@ pub fn inject_script(
     var fallback = heuristicButton();
     if (fallback) {{ fallback.click(); return "clicked-heuristic"; }}
     ["keydown", "keypress", "keyup"].forEach(function (type) {{
-      input.dispatchEvent(new KeyboardEvent(type, {{
-        key: "Enter", code: "Enter", keyCode: 13, which: 13,
-        bubbles: true, cancelable: true
-      }}));
+      var ev = new KeyboardEvent(type, {{
+        key: "Enter", code: "Enter",
+        bubbles: true, cancelable: true, composed: true
+      }});
+      // WebKit ignores keyCode/which in the KeyboardEvent init dict;
+      // many handlers still branch on them, so force the values.
+      try {{
+        Object.defineProperty(ev, "keyCode", {{ get: function () {{ return 13; }} }});
+        Object.defineProperty(ev, "which", {{ get: function () {{ return 13; }} }});
+        Object.defineProperty(ev, "charCode", {{
+          get: function () {{ return type === "keypress" ? 13 : 0; }}
+        }});
+      }} catch (e) {{}}
+      input.dispatchEvent(ev);
     }});
     return "enter";
   }}
@@ -380,7 +475,7 @@ pub fn inject_script(
           if (diagReported) return;
           diagReported = true;
           var detail = "fill=" + fillMethod + " buttons=" +
-            seenButtons.slice(0, 6).map(describe).join(", ");
+            seenButtons.slice(0, 8).map(describe).join(", ");
           reportDiag(action, composerText().indexOf(text) === -1, detail);
         }}, 700);
       }}
