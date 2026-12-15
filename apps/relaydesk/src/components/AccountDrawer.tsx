@@ -11,7 +11,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Crosshair, Eye, EyeOff, Moon, Power, X } from "lucide-react";
 import {
+  cancelQueueItem,
   closeAccountView,
+  getWorkerDiag,
   openAccountView,
   pickerSkip,
   pickerStatus,
@@ -24,6 +26,7 @@ import {
   type PickerStatus,
   type QueueItem,
   type SiteDriver,
+  type WorkerDiag,
   type Viewport,
   type Worker,
 } from "../lib/api";
@@ -49,6 +52,25 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
   const [pickerBusy, setPickerBusy] = useState(false);
   const [pickerNotice, setPickerNotice] = useState<string | null>(null);
   const [savedSelectors, setSavedSelectors] = useState<CustomSelectors | null>(null);
+  const [diag, setDiag] = useState<WorkerDiag | null>(null);
+
+  // Last injection diagnostic, refreshed while the drawer is open so a
+  // stuck job shows whether the prompt actually reached the provider.
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      getWorkerDiag(worker.id)
+        .then((d) => {
+          if (!cancelled) setDiag(d);
+        })
+        .catch(() => {});
+    load();
+    const timer = setInterval(load, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [worker.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -431,16 +453,36 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
         {workerQueue.length > 0 && (
           <div className="mt-5">
             <h3 className="text-[13px] font-semibold">Queued for this worker</h3>
+            {diag && (
+              <p className="mt-2 rounded-lg border border-border-subtle px-3 py-2 font-mono text-[12.5px] text-text-secondary">
+                Last dispatch: input {diag.input_found ? "found" : "NOT found"} ·{" "}
+                {diag.submit_action} · composer{" "}
+                {diag.composer_cleared ? "cleared" : "still holds the prompt"}
+              </p>
+            )}
             <ul className="mt-2 space-y-2">
               {workerQueue.map((q) => (
                 <li
                   key={q.id}
-                  className="rounded-lg border border-border-subtle px-3 py-2"
+                  className="flex items-start justify-between gap-3 rounded-lg border border-border-subtle px-3 py-2"
                 >
-                  <p className="text-[13px]">{q.prompt_text}</p>
-                  <p className="mt-0.5 font-mono text-[12.5px] text-text-secondary">
-                    {q.status}
-                  </p>
+                  <div className="min-w-0">
+                    <p className="text-[13px]">{q.prompt_text}</p>
+                    <p className="mt-0.5 font-mono text-[12.5px] text-text-secondary">
+                      {q.status}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cancelQueueItem(q.id)
+                        .then(() => onChanged())
+                        .catch((e) => setNotice(String(e)));
+                    }}
+                    className="shrink-0 rounded-md border border-border-subtle px-2 py-1 text-[12.5px] text-text-secondary hover:text-text-primary"
+                  >
+                    Cancel
+                  </button>
                 </li>
               ))}
             </ul>
