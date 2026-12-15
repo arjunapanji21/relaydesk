@@ -53,7 +53,9 @@
     "allow-picker-skip-cmd",
     "allow-stop-picker-cmd",
     "allow-save-picker-selectors-cmd",
-    "allow-get-custom-selectors-cmd"
+    "allow-get-custom-selectors-cmd",
+    "allow-get-worker-diag-cmd",
+    "allow-cancel-queue-item-cmd"
   ],
   "webviews": [
     "main"

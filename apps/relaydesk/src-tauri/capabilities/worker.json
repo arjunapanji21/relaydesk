@@ -1,12 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "description": "Lets provider pages inside worker webviews report completion observations to the worker_report_result command (DESIGN.md \u00a73.4), element picks to picker_element_picked (DESIGN.md \u00a73.5), and login-state probes to worker_report_login_state. Narrowed in M4 (DESIGN.md \u00a76 hardening task) and extended in M5 with picker_element_picked: this capability grants exactly three commands \u2014 allow-worker-report-result, allow-picker-element-picked, and allow-worker-report-login-state \u2014 to the five built-in provider origins, on worker-* webviews only (local: false, so it never applies to local content). It does not grant core:default, so a provider page cannot invoke any other command. Defense in depth: every handler verifies the invoking webview's label is worker-<account_id> before trusting the payload.",
+  "description": "Lets provider pages inside worker webviews report completion observations to the worker_report_result command (DESIGN.md \u00a73.4), element picks to picker_element_picked (DESIGN.md \u00a73.5), and login-state probes to worker_report_login_state. Narrowed in M4 (DESIGN.md \u00a76 hardening task) and extended in M5 with picker_element_picked: this capability grants exactly four commands \u2014 allow-worker-report-result, allow-picker-element-picked, allow-worker-report-login-state, and allow-worker-report-diag \u2014 to the five built-in provider origins, on worker-* webviews only (local: false, so it never applies to local content). It does not grant core:default, so a provider page cannot invoke any other command. Defense in depth: every handler verifies the invoking webview's label is worker-<account_id> before trusting the payload.",
   "identifier": "worker",
   "local": false,
   "permissions": [
     "allow-worker-report-result",
     "allow-picker-element-picked",
-    "allow-worker-report-login-state"
+    "allow-worker-report-login-state",
+    "allow-worker-report-diag"
   ],
   "remote": {
     "urls": [
