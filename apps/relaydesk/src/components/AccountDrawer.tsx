@@ -458,6 +458,7 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
                 Last dispatch: input {diag.input_found ? "found" : "NOT found"} ·{" "}
                 {diag.submit_action} · composer{" "}
                 {diag.composer_cleared ? "cleared" : "still holds the prompt"}
+                {diag.detail ? ` · ${diag.detail}` : ""}
               </p>
             )}
             <ul className="mt-2 space-y-2">
