@@ -101,6 +101,7 @@ struct WorkerDiag {
     input_found: bool,
     submit_action: String,
     composer_cleared: bool,
+    detail: String,
     at_ms: i64,
 }
 
@@ -111,6 +112,8 @@ struct DiagPayload {
     input_found: bool,
     submit_action: String,
     composer_cleared: bool,
+    #[serde(default)]
+    detail: String,
 }
 
 /// The driver a worker actually runs: built-in selectors overlaid
@@ -817,12 +820,13 @@ fn worker_report_diag(
         );
     }
     eprintln!(
-        "RelayDesk inject diag for {} (queue {}): input_found={} action={} composer_cleared={}",
+        "RelayDesk inject diag for {} (queue {}): input_found={} action={} composer_cleared={} {}",
         payload.account_id,
         payload.queue_id,
         payload.input_found,
         payload.submit_action,
-        payload.composer_cleared
+        payload.composer_cleared,
+        payload.detail
     );
     state
         .diag
@@ -835,6 +839,7 @@ fn worker_report_diag(
                 input_found: payload.input_found,
                 submit_action: payload.submit_action,
                 composer_cleared: payload.composer_cleared,
+                detail: payload.detail,
                 at_ms: now_ms(),
             },
         );
