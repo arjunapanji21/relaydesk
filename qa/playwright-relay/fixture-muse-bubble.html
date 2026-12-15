@@ -16,19 +16,32 @@
   <main id="chat">
     <div class="hatch-chat-groupable-bubble rounded-22">Balasan lama dari Archer.</div>
   </main>
-  <div id="composer">
-    <button id="attach" type="button">+</button>
-    <textarea class="text-text-primary block" placeholder="Message Archer…"></textarea>
-    <button id="send" type="button">
-      <svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 19V5M5 12l7-7 7 7" stroke="currentColor" fill="none"/></svg>
-    </button>
+  <div id="wrap">
+    <div id="composer">
+      <button id="attach" type="button">+</button>
+      <textarea class="text-text-primary block" placeholder="Message Archer…"></textarea>
+    </div>
+    <div id="actions">
+      <button id="send" type="button" disabled>
+        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 19V5M5 12l7-7 7 7" stroke="currentColor" fill="none"/></svg>
+      </button>
+    </div>
   </div>
   <script>
     const ta = document.querySelector('textarea');
     const chat = document.getElementById('chat');
+    // Like muse.ai: the send button enables only on a TRUSTED input
+    // event (real editing pipeline). A synthetic InputEvent after a
+    // native-setter fill leaves it disabled — the round-3 failure.
+    ta.addEventListener('input', (e) => {
+      if (e.isTrusted && ta.value.trim()) {
+        document.getElementById('send').disabled = false;
+      }
+    });
     document.getElementById('send').addEventListener('click', () => {
       if (!ta.value.trim()) return;
       ta.value = '';
+      document.getElementById('send').disabled = true;
       const reply = document.createElement('div');
       reply.className = 'hatch-chat-groupable-bubble rounded-22';
       chat.appendChild(reply);

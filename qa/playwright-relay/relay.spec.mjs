@@ -156,5 +156,6 @@ test('muse-calibrated: generalised bubble selector + heuristic send button', asy
   const diag = rs.find((r) => r.cmd === 'worker_report_diag');
   expect(diag.payload.input_found).toBe(true);
   expect(diag.payload.submit_action).toContain('clicked-heuristic');
+  expect(diag.payload.detail).toContain('fill=execCommand');
   expect(diag.payload.composer_cleared).toBe(true);
 });
