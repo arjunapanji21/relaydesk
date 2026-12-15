@@ -101,8 +101,9 @@ pub use lan::{
     BridgeBind, QrPayload,
 };
 pub use picker::{
-    build_selector, get_custom_selectors, picker_overlay_script, picker_remove_script,
-    save_custom_selectors, CustomSelectors, ElementInfo, PickerSession, PickerStep,
+    apply_custom_selectors, build_selector, generalize_selector, get_custom_selectors,
+    picker_overlay_script, picker_remove_script, save_custom_selectors, CustomSelectors,
+    ElementInfo, PickerSession, PickerStep,
 };
 pub use crypto::{
     base64_decode, decrypt_config, encrypt_config, generate_master_key, parse_proxy_url,

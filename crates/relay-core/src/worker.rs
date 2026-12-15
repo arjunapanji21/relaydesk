@@ -195,9 +195,26 @@ pub fn init_script_smart() -> String {
 ///   submit is retried once. If it still does not go through, the
 ///   observer's reply timeout fails the job honestly instead of
 ///   completing with an empty reply.
-pub fn inject_script(driver: &SiteDriverDetail, prompt: &str) -> String {
+///
+/// Round 3 (2026-12-15, queue stuck behind a `running` job with no
+/// visibility): when the submit selector matches nothing usable, the
+/// script falls back to a heuristic search — a `button[type=submit]`,
+/// a button whose aria-label/title mentions send/kirim, or the last
+/// visible enabled button inside the composer's form/container — and
+/// it reports what actually happened to `worker_report_diag`
+/// (input found, submit action taken, composer cleared), so the
+/// drawer can show why a job is or is not progressing instead of the
+/// user guessing from a `running` row.
+pub fn inject_script(
+    driver: &SiteDriverDetail,
+    prompt: &str,
+    account_id: &str,
+    queue_id: &str,
+) -> String {
     let input_sel = serde_json::to_string(&driver.input_selector).unwrap_or_default();
     let prompt_json = serde_json::to_string(prompt).unwrap_or_default();
+    let account_json = serde_json::to_string(account_id).unwrap_or_default();
+    let queue_json = serde_json::to_string(queue_id).unwrap_or_default();
     let submit_sel = match &driver.submit_selector {
         Some(sel) => serde_json::to_string(sel).unwrap_or_default(),
         None => "null".to_string(),
@@ -210,9 +227,24 @@ pub fn inject_script(driver: &SiteDriverDetail, prompt: &str) -> String {
     if (candidates[i].getClientRects().length) {{ input = candidates[i]; break; }}
   }}
   if (!input && candidates.length) input = candidates[0];
-  if (!input) return "input-not-found";
   var text = {prompt_json};
   var submitSelector = {submit_sel};
+  var accountId = {account_json};
+  var queueId = {queue_json};
+  function reportDiag(action, cleared) {{
+    try {{
+      window.__TAURI_INTERNALS__.invoke("worker_report_diag", {{
+        payload: {{
+          account_id: accountId,
+          queue_id: queueId,
+          input_found: !!input,
+          submit_action: action,
+          composer_cleared: cleared
+        }}
+      }});
+    }} catch (e) {{}}
+  }}
+  if (!input) {{ reportDiag("input-not-found", false); return "input-not-found"; }}
   input.focus();
   if (input.isContentEditable) {{
     var sel = window.getSelection();
@@ -236,28 +268,62 @@ pub fn inject_script(driver: &SiteDriverDetail, prompt: &str) -> String {
       ? (input.innerText || "")
       : (input.value || "");
   }}
+  function usable(btn) {{
+    return btn && !btn.disabled && btn.getClientRects().length;
+  }}
+  function heuristicButton() {{
+    var scope = input.form || input.closest("form") || input.parentElement;
+    var hops = 0;
+    while (scope && hops < 4) {{
+      var typed = scope.querySelector('button[type="submit"]');
+      if (usable(typed)) return typed;
+      var buttons = scope.querySelectorAll("button");
+      var lastUsable = null;
+      for (var i = 0; i < buttons.length; i++) {{
+        if (!usable(buttons[i])) continue;
+        var label = ((buttons[i].getAttribute("aria-label") || "") + " " +
+          (buttons[i].getAttribute("title") || "")).toLowerCase();
+        if (label.indexOf("send") !== -1 || label.indexOf("kirim") !== -1) {{
+          return buttons[i];
+        }}
+        lastUsable = buttons[i];
+      }}
+      if (lastUsable && hops >= 1) return lastUsable;
+      scope = scope.parentElement;
+      hops++;
+    }}
+    return null;
+  }}
   function submit() {{
     if (submitSelector) {{
       var btn = document.querySelector(submitSelector);
-      if (btn && !btn.disabled) {{ btn.click(); return; }}
+      if (usable(btn)) {{ btn.click(); return "clicked-selector"; }}
     }}
+    var fallback = heuristicButton();
+    if (fallback) {{ fallback.click(); return "clicked-heuristic"; }}
     ["keydown", "keypress", "keyup"].forEach(function (type) {{
       input.dispatchEvent(new KeyboardEvent(type, {{
         key: "Enter", code: "Enter", keyCode: 13, which: 13,
         bubbles: true, cancelable: true
       }}));
     }});
+    return "enter";
   }}
-  submit();
+  var action = submit();
   setTimeout(function () {{
-    if (composerText().indexOf(text) !== -1) submit();
+    if (composerText().indexOf(text) !== -1) action = submit() + "-retry";
+    setTimeout(function () {{
+      reportDiag(action, composerText().indexOf(text) === -1);
+    }}, 700);
   }}, 900);
   return "injected";
 }})();
 "#,
         input_sel = input_sel,
         prompt_json = prompt_json,
-        submit_sel = submit_sel
+        submit_sel = submit_sel,
+        account_json = account_json,
+        queue_json = queue_json
     )
 }
 
@@ -270,13 +336,18 @@ pub fn inject_script(driver: &SiteDriverDetail, prompt: &str) -> String {
 ///
 /// Baseline guard (2026-12-14 real-device fix): the script snapshots
 /// the message count and latest text when it starts, and only reports
-/// once something is actually new — a further message node, or
-/// non-empty text that differs from the baseline. Before this, a
-/// driver whose message selector matched nothing reported empty text
-/// every poll, and empty-but-stable text completed the job with an
-/// empty reply. Rust additionally refuses to complete on empty text
-/// and fails the job on a reply timeout, so a prompt that never
-/// reached the provider surfaces as an honest failure.
+/// reply TEXT once something is actually new — a further message
+/// node, or non-empty text that differs from the baseline. Before
+/// this, a driver whose message selector matched nothing reported
+/// empty text every poll, and empty-but-stable text completed the
+/// job with an empty reply.
+///
+/// Heartbeat (2026-12-15 round 3): every poll still reports, with
+/// empty text when nothing is new. The first version returned early
+/// instead, which starved Rust's reply timeout — it is only
+/// evaluated when an observation arrives — so a job whose reply
+/// never appeared stayed `running` forever and blocked the FIFO.
+/// Rust refuses to complete on empty text, so heartbeats are safe.
 pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &str) -> String {
     let msg_sel = serde_json::to_string(&driver.message_selector).unwrap_or_default();
     let gen_sel = match &driver.generating_indicator_selector {
@@ -311,9 +382,8 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
     var now = snapshot();
     var isNew = now.count > baseline.count ||
       (now.text.trim() !== "" && now.text !== baseline.text);
-    if (!isNew && !generating) return;
     var hrefs = [];
-    if (now.last) {{
+    if (isNew && now.last) {{
       now.last.querySelectorAll("a[href]").forEach(function (a) {{
         if (a.href) hrefs.push(a.href);
       }});
@@ -324,7 +394,7 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
           account_id: accountId,
           queue_id: queueId,
           generating: generating,
-          text: now.text,
+          text: isNew ? now.text : "",
           hrefs: hrefs,
           message_count: now.count
         }}
@@ -430,7 +500,7 @@ mod tests {
     #[test]
     fn inject_script_escapes_prompt_and_selectors() {
         let d = driver();
-        let s = inject_script(&d, "say \"hi\"\nnew line");
+        let s = inject_script(&d, "say \"hi\"\nnew line", "acc-1", "q-1");
         assert!(s.contains("#prompt-textarea"));
         assert!(s.contains("send-button"));
         // JSON-escaped: no raw newline or unescaped quote inside the literal.
@@ -446,10 +516,14 @@ mod tests {
     fn inject_script_falls_back_to_enter_without_submit_selector() {
         let mut d = driver();
         d.submit_selector = None;
-        let s = inject_script(&d, "hello");
+        let s = inject_script(&d, "hello", "acc-1", "q-1");
         assert!(s.contains("submitSelector = null"));
         assert!(s.contains("KeyboardEvent"));
         assert!(s.contains("\"Enter\""));
+        // Heuristic submit fallback + diagnostics report.
+        assert!(s.contains("heuristicButton"));
+        assert!(s.contains("worker_report_diag"));
+        assert!(s.contains("acc-1"));
     }
 
     #[test]

@@ -100,9 +100,16 @@ pub struct ElementInfo {
 
 /// Build a deterministic CSS selector for a picked element:
 /// * an element id wins (`#id` — unique by definition);
-/// * otherwise `tag.class1.class2:nth-of-type(n)` with at most the
-///   first two usable classes (alphanumeric, `-`, `_` only — anything
-///   else is dropped, never trusted into the selector).
+/// * otherwise `tag.class1.class2` with at most the first two usable
+///   classes (alphanumeric, `-`, `_` only — anything else is dropped,
+///   never trusted into the selector);
+/// * `:nth-of-type(n)` is appended ONLY when the element has no usable
+///   class. With classes present it is harmful: a calibrated reply
+///   bubble `div.hatch-chat-groupable-bubble:nth-of-type(1)` matches
+///   one specific OLD bubble forever, so the observer's baseline never
+///   changes and no new reply is ever reported (2026-12-15 real-device
+///   bug). Without nth, the selector matches every bubble and the
+///   observer reads the latest one.
 /// The result is always a single simple selector, never a combinator.
 pub fn build_selector(info: &ElementInfo) -> String {
     let tag = sanitize_tag(&info.tag);
@@ -116,6 +123,7 @@ pub fn build_selector(info: &ElementInfo) -> String {
         }
     }
     let mut sel = tag;
+    let mut class_count = 0;
     for class in info.classes.iter().take(2) {
         let clean: String = class
             .chars()
@@ -124,9 +132,12 @@ pub fn build_selector(info: &ElementInfo) -> String {
         if !clean.is_empty() {
             sel.push('.');
             sel.push_str(&clean);
+            class_count += 1;
         }
     }
-    sel.push_str(&format!(":nth-of-type({})", info.nth_of_type.max(1)));
+    if class_count == 0 {
+        sel.push_str(&format!(":nth-of-type({})", info.nth_of_type.max(1)));
+    }
     sel
 }
 
@@ -348,6 +359,54 @@ pub fn get_custom_selectors(
     Ok(serde_json::from_str(&json).ok())
 }
 
+/// Strip `:nth-of-type(n)` from a selector calibrated by an older
+/// build. Saved selectors from before the 2026-12-15 fix pin the reply
+/// bubble to one specific old node; generalising at load time repairs
+/// those calibrations without forcing the user to recalibrate. A
+/// selector that becomes empty (never produced by `build_selector`)
+/// is returned unchanged.
+pub fn generalize_selector(selector: &str) -> String {
+    let mut out = String::with_capacity(selector.len());
+    let mut rest = selector;
+    while let Some(idx) = rest.find(":nth-of-type(") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + ":nth-of-type(".len()..];
+        match after.find(')') {
+            Some(end) => rest = &after[end + 1..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+        selector.to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Overlay one account's calibrated selectors onto its site driver.
+/// This is the step that makes calibration real: before 2026-12-15
+/// the saved selectors were displayed in the drawer but never applied,
+/// so inject/observer always ran the built-in driver selectors.
+/// Optional steps the user skipped keep the driver's selector.
+pub fn apply_custom_selectors(
+    driver: &mut crate::types::SiteDriverDetail,
+    custom: &CustomSelectors,
+) {
+    driver.input_selector = generalize_selector(&custom.input_selector);
+    if let Some(submit) = &custom.submit_selector {
+        driver.submit_selector = Some(generalize_selector(submit));
+    }
+    driver.message_selector = generalize_selector(&custom.message_selector);
+    if let Some(generating) = &custom.generating_indicator_selector {
+        driver.generating_indicator_selector = Some(generalize_selector(generating));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,7 +435,7 @@ mod tests {
                 &["prose", "message-content"],
                 3
             )),
-            "div.prose.message-content:nth-of-type(3)"
+            "div.prose.message-content"
         );
         assert_eq!(
             build_selector(&element("button", None, &[], 2)),
@@ -385,7 +444,7 @@ mod tests {
         // Only the first two classes are kept.
         assert_eq!(
             build_selector(&element("div", None, &["a", "b", "c"], 1)),
-            "div.a.b:nth-of-type(1)"
+            "div.a.b"
         );
         // Junk in ids/classes is stripped, never trusted into the selector.
         assert_eq!(
@@ -418,7 +477,7 @@ mod tests {
         let selectors = session.to_custom_selectors().unwrap();
         assert_eq!(selectors.input_selector, "#prompt");
         assert_eq!(selectors.submit_selector, None);
-        assert_eq!(selectors.message_selector, "div.prose:nth-of-type(1)");
+        assert_eq!(selectors.message_selector, "div.prose");
         assert_eq!(selectors.generating_indicator_selector, None);
     }
 
@@ -472,5 +531,52 @@ mod tests {
         )
         .unwrap();
         assert!(get_custom_selectors(&conn, "acc-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn generalize_selector_strips_nth_of_type() {
+        assert_eq!(
+            generalize_selector("div.hatch-chat-groupable-bubble.rounded-22:nth-of-type(1)"),
+            "div.hatch-chat-groupable-bubble.rounded-22"
+        );
+        assert_eq!(
+            generalize_selector("textarea.text-text-primary.block:nth-of-type(1)"),
+            "textarea.text-text-primary.block"
+        );
+        assert_eq!(generalize_selector("#prompt"), "#prompt");
+        assert_eq!(generalize_selector("div.prose"), "div.prose");
+    }
+
+    #[test]
+    fn apply_custom_selectors_overrides_driver_and_generalizes() {
+        let mut driver = crate::types::SiteDriverDetail {
+            id: "muse".to_string(),
+            name: "Muse AI".to_string(),
+            default_url: "https://muse.ai/".to_string(),
+            input_selector: "textarea".to_string(),
+            submit_selector: Some("button[aria-label*=\"Send\" i]".to_string()),
+            message_selector: "article".to_string(),
+            generating_indicator_selector: None,
+            stability_ms: 3000,
+            is_builtin: true,
+        };
+        let custom = CustomSelectors {
+            input_selector: "textarea.text-text-primary.block:nth-of-type(1)".to_string(),
+            submit_selector: None,
+            message_selector: "div.hatch-chat-groupable-bubble.rounded-22:nth-of-type(1)"
+                .to_string(),
+            generating_indicator_selector: None,
+        };
+        apply_custom_selectors(&mut driver, &custom);
+        assert_eq!(driver.input_selector, "textarea.text-text-primary.block");
+        assert_eq!(
+            driver.message_selector,
+            "div.hatch-chat-groupable-bubble.rounded-22"
+        );
+        // Skipped optional steps keep the driver selector.
+        assert_eq!(
+            driver.submit_selector.as_deref(),
+            Some("button[aria-label*=\"Send\" i]")
+        );
     }
 }
