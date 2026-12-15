@@ -171,7 +171,7 @@ pub fn picker_overlay_script(step: PickerStep, account_id: &str) -> String {
   var label = {label_json};
   var hovered = null;
   var chip = document.createElement("div");
-  chip.textContent = "RelayDesk picker — click the " + label + " (Esc to cancel)";
+  chip.textContent = "RelayDesk picker — click the " + label + " to record it (the click will not send anything; Esc to cancel)";
   chip.style.cssText = "position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#2563EB;color:#fff;font:600 13px Inter,sans-serif;padding:6px 12px;border-radius:9999px;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,.25)";
   document.body.appendChild(chip);
   function classesOf(el) {{
@@ -188,6 +188,13 @@ pub fn picker_overlay_script(step: PickerStep, account_id: &str) -> String {
   function onMove(e) {{
     var el = e.target;
     if (!el || el === chip || el === document.body || el === document.documentElement) return;
+    if (el.closest) {{
+      if (step === "submit") {{
+        el = el.closest('button, [role="button"], a, input[type="submit"]') || el;
+      }} else if (step === "input") {{
+        el = el.closest('textarea, input, [contenteditable="true"]') || el;
+      }}
+    }}
     if (hovered && hovered !== el) hovered.style.outline = "";
     hovered = el;
     el.style.outline = "2px solid #2563EB";
@@ -198,6 +205,18 @@ pub fn picker_overlay_script(step: PickerStep, account_id: &str) -> String {
     e.stopPropagation();
     var el = e.target;
     if (!el || el === chip) return;
+    // Record the interactive element, not the icon inside it: a
+    // click on an icon-only send button lands on its svg/path, and
+    // a selector for that never matches the button (2026-12-15:
+    // Arjuna clicked send during calibration and nothing recorded
+    // usefully). Message/generating steps keep the clicked element.
+    if (el.closest) {{
+      if (step === "submit") {{
+        el = el.closest('button, [role="button"], a, input[type="submit"]') || el;
+      }} else if (step === "input") {{
+        el = el.closest('textarea, input, [contenteditable="true"]') || el;
+      }}
+    }}
     var info = {{
       tag: el.tagName ? el.tagName.toLowerCase() : "div",
       id: el.id || null,
@@ -498,6 +517,11 @@ mod tests {
         assert!(script.contains("Escape"));
         assert!(script.contains("Chat input box"));
         assert!(script.contains("nth_of_type"));
+        assert!(
+            script.contains("closest('button"),
+            "submit step records the button, not its icon"
+        );
+        assert!(script.contains("will not send anything"));
     }
 
     #[test]
