@@ -28,7 +28,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use relay_core::{
-    add_bypass_domain, bind_smart_proxy, complete_queue_item, delete_tunnel_profile,
+    add_bypass_domain, apply_custom_selectors, bind_smart_proxy, complete_queue_item,
+    delete_tunnel_profile,
     enqueue_dispatch, fail_queue_item, get_custom_selectors, get_driver_detail,
     get_tunnel_profile, get_worker, insert_tunnel_profile, insert_worker, list_bypass_domains,
     list_messages, list_queue, list_site_drivers, list_threads, list_tunnel_profiles,
@@ -38,7 +39,7 @@ use relay_core::{
     set_default_tunnel_profile, set_worker_routing, tab_proxy_url, update_worker_status,
     validate_profile, BrowserTab, BypassDomain, CompletionTracker, CustomSelectors,
     ElementInfo, Message, Observation, PickerSession, PickerStep, QueueItem, SiteDriver,
-    SmartProxyState, Thread, TunnelProfile, Worker, WorkerRouting,
+    SiteDriverDetail, SmartProxyState, Thread, TunnelProfile, Worker, WorkerRouting,
 };
 use relay_core::{
     apply_migrations, crash_recovery, create_browser_tab, delete_browser_tab,
@@ -86,6 +87,43 @@ struct AppState {
     /// (M5, DESIGN.md §3.5). Picks live here until the user saves
     /// them — nothing is written to SQLite before that.
     picker: Mutex<HashMap<String, PickerSession>>,
+    /// Last injection diagnostic per account, reported by the inject
+    /// script itself (input found, submit action, composer cleared).
+    /// Shown in the account drawer so a stuck `running` job explains
+    /// itself instead of leaving the user guessing.
+    diag: Mutex<HashMap<String, WorkerDiag>>,
+}
+
+/// Injection diagnostic for one worker (see `worker_report_diag`).
+#[derive(Debug, Clone, Serialize)]
+struct WorkerDiag {
+    queue_id: String,
+    input_found: bool,
+    submit_action: String,
+    composer_cleared: bool,
+    at_ms: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiagPayload {
+    account_id: String,
+    queue_id: String,
+    input_found: bool,
+    submit_action: String,
+    composer_cleared: bool,
+}
+
+/// The driver a worker actually runs: built-in selectors overlaid
+/// with the account's calibrated custom selectors, when present.
+/// Before 2026-12-15 calibration was saved and displayed but never
+/// applied, so inject/observer/login-probe always used the built-in
+/// selectors no matter what the user picked.
+fn effective_driver(db: &Connection, worker: &Worker) -> Option<SiteDriverDetail> {
+    let mut driver = get_driver_detail(db, &worker.driver_id).ok().flatten()?;
+    if let Ok(Some(custom)) = get_custom_selectors(db, &worker.id) {
+        apply_custom_selectors(&mut driver, &custom);
+    }
+    Some(driver)
 }
 
 #[derive(Debug, Serialize)]
@@ -241,7 +279,7 @@ fn ensure_worker_webview(state: &AppState, account_id: &str) -> WebviewReady {
         let Ok(Some(worker)) = get_worker(&db, account_id) else {
             return WebviewReady::Unavailable;
         };
-        let Ok(Some(driver)) = get_driver_detail(&db, &worker.driver_id) else {
+        let Some(driver) = effective_driver(&db, &worker) else {
             return WebviewReady::Unavailable;
         };
         let routing = list_worker_routing(&db).unwrap_or_default();
@@ -332,9 +370,7 @@ fn try_execute_next(
         let worker = get_worker(&db, account_id)
             .map_err(|e| e.to_string())?
             .ok_or("Worker no longer exists")?;
-        get_driver_detail(&db, &worker.driver_id)
-            .map_err(|e| e.to_string())?
-            .ok_or("Worker driver no longer exists")?
+        effective_driver(&db, &worker).ok_or("Worker driver no longer exists")?
     };
     if let Err(e) = worker_host::inject_prompt(
         &state.webviews,
@@ -625,9 +661,8 @@ fn open_account_view_cmd(
         let worker = get_worker(&db, &account_id)
             .map_err(|e| e.to_string())?
             .ok_or("Worker no longer exists")?;
-        let driver = get_driver_detail(&db, &worker.driver_id)
-            .map_err(|e| e.to_string())?
-            .ok_or("Worker driver no longer exists")?;
+        let driver =
+            effective_driver(&db, &worker).ok_or("Worker driver no longer exists")?;
         let routing = list_worker_routing(&db).map_err(|e| e.to_string())?;
         let route = routing.iter().find(|w| w.account_id == account_id);
         let proxy_url = route
@@ -675,9 +710,9 @@ fn spawn_login_state_poller(app: AppHandle, account_id: String) {
                 let Ok(Some(worker)) = get_worker(&db, &account_id) else {
                     return;
                 };
-                match get_driver_detail(&db, &worker.driver_id) {
-                    Ok(Some(driver)) => driver,
-                    _ => return,
+                match effective_driver(&db, &worker) {
+                    Some(driver) => driver,
+                    None => return,
                 }
             };
             if !worker_host::probe_login_state(&state.webviews, &account_id, &driver) {
@@ -764,6 +799,100 @@ fn close_account_view_cmd(state: State<'_, AppState>, account_id: String) -> Res
     worker_host::hide_account_view(&state.webviews, &account_id)
 }
 
+/// Injection diagnostic from a worker webview's inject script:
+/// whether the chat input was found, how submission was attempted
+/// (`clicked-selector` | `clicked-heuristic` | `enter`, each possibly
+/// suffixed `-retry`, or `input-not-found`), and whether the composer
+/// cleared afterwards. Stored per account for the drawer; also logged.
+/// Same caller-label verification as `worker_report_result`.
+#[tauri::command]
+fn worker_report_diag(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    payload: DiagPayload,
+) -> Result<(), String> {
+    if webview.label() != format!("worker-{}", payload.account_id) {
+        return Err(
+            "worker_report_diag may only be called from that worker's account view".to_string(),
+        );
+    }
+    eprintln!(
+        "RelayDesk inject diag for {} (queue {}): input_found={} action={} composer_cleared={}",
+        payload.account_id,
+        payload.queue_id,
+        payload.input_found,
+        payload.submit_action,
+        payload.composer_cleared
+    );
+    state
+        .diag
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(
+            payload.account_id.clone(),
+            WorkerDiag {
+                queue_id: payload.queue_id,
+                input_found: payload.input_found,
+                submit_action: payload.submit_action,
+                composer_cleared: payload.composer_cleared,
+                at_ms: now_ms(),
+            },
+        );
+    Ok(())
+}
+
+/// Last injection diagnostic for one worker, if any this session.
+#[tauri::command]
+fn get_worker_diag_cmd(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<Option<WorkerDiag>, String> {
+    Ok(state
+        .diag
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get(&account_id)
+        .cloned())
+}
+
+/// Cancel one queued job (pending or running) from the drawer. A
+/// running job's observer keeps polling but Rust ignores reports for
+/// non-running items, and its tracker is dropped here. The worker
+/// returns to `idle` (unless it must sign in again) and the next
+/// pending job starts, so one stuck job can no longer block the FIFO
+/// until the reply timeout.
+#[tauri::command]
+fn cancel_queue_item_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    queue_id: String,
+) -> Result<(), String> {
+    let account_id = {
+        let db = lock_db(&state)?;
+        let account_id: Option<String> = db
+            .query_row(
+                "SELECT account_id FROM worker_queue WHERE id = ?1 \
+                 AND status IN ('pending', 'running')",
+                rusqlite::params![queue_id],
+                |row| row.get(0),
+            )
+            .ok();
+        let Some(account_id) = account_id else {
+            return Ok(());
+        };
+        fail_queue_item(&db, &queue_id, "cancelled_by_user").map_err(|e| e.to_string())?;
+        account_id
+    };
+    state
+        .trackers
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&queue_id);
+    broadcast_worker_status(&app, &account_id);
+    let _ = try_execute_next(&state, &account_id);
+    Ok(())
+}
+
 /// Completion observation from a worker webview's observer script
 /// (DESIGN.md §3.4). The Rust `CompletionTracker` decides when the reply
 /// is complete; on completion the inbound message is persisted, the queue
@@ -810,8 +939,7 @@ fn worker_report_result(
         let worker = get_worker(&db, &payload.account_id)
             .map_err(|e| e.to_string())?
             .ok_or("Worker no longer exists")?;
-        get_driver_detail(&db, &worker.driver_id)
-            .map_err(|e| e.to_string())?
+        effective_driver(&db, &worker)
             .map(|d| d.stability_ms)
             .unwrap_or(2500)
     };
@@ -1758,6 +1886,7 @@ pub fn run() {
                 tunnel: TunnelRuntime::new(smart_state, smart_port),
                 bridge: bridge_runtime,
                 picker: Mutex::new(HashMap::new()),
+                diag: Mutex::new(HashMap::new()),
             });
             // M4: drain inbound `chat.send` frames from paired devices.
             if let Some(rx) = bridge_inbound_rx {
@@ -1781,6 +1910,9 @@ pub fn run() {
             set_account_view_bounds_cmd,
             worker_report_result,
             worker_report_login_state,
+            worker_report_diag,
+            get_worker_diag_cmd,
+            cancel_queue_item_cmd,
             list_tunnel_profiles_cmd,
             create_tunnel_profile_cmd,
             delete_tunnel_profile_cmd,

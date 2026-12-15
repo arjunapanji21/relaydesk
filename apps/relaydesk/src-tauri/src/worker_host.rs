@@ -246,11 +246,14 @@ pub fn inject_prompt(
     let webview = map
         .get(account_id)
         .ok_or_else(|| "Worker webview is not open — open the account view first".to_string())?;
-    webview
-        .eval(inject_script(driver, prompt))
-        .map_err(|e| e.to_string())?;
+    // Observer first, so its baseline snapshot predates the prompt;
+    // injecting first could let a fast reply placeholder land in the
+    // baseline and hide the new reply.
     webview
         .eval(observer_script(driver, account_id, queue_id))
+        .map_err(|e| e.to_string())?;
+    webview
+        .eval(inject_script(driver, prompt, account_id, queue_id))
         .map_err(|e| e.to_string())?;
     Ok(())
 }
