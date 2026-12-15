@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Fixture: calibrated Muse-style bubbles</title></head>
+<body>
+  <!--
+    Simulates the calibrated muse.ai shape from Arjuna's picker
+    (2026-12-15): input `textarea.text-text-primary.block`, reply
+    bubbles `div.hatch-chat-groupable-bubble.rounded-22`, and an
+    icon-only send button with NO aria-label (so the generic submit
+    selector misses and the heuristic fallback must find it as the
+    last button in the composer container). The old bubble is the
+    observer baseline; only the NEW bubble may be reported. With the
+    old `:nth-of-type(1)` selector this fixture would report the old
+    bubble forever — that was the stuck-queue bug.
+  -->
+  <main id="chat">
+    <div class="hatch-chat-groupable-bubble rounded-22">Balasan lama dari Archer.</div>
+  </main>
+  <div id="composer">
+    <button id="attach" type="button">+</button>
+    <textarea class="text-text-primary block" placeholder="Message Archer…"></textarea>
+    <button id="send" type="button">
+      <svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 19V5M5 12l7-7 7 7" stroke="currentColor" fill="none"/></svg>
+    </button>
+  </div>
+  <script>
+    const ta = document.querySelector('textarea');
+    const chat = document.getElementById('chat');
+    document.getElementById('send').addEventListener('click', () => {
+      if (!ta.value.trim()) return;
+      ta.value = '';
+      const reply = document.createElement('div');
+      reply.className = 'hatch-chat-groupable-bubble rounded-22';
+      chat.appendChild(reply);
+      const words = ['Halo', 'juga,', 'prompt', 'sampai', 'dan', 'dibalas.'];
+      let i = 0;
+      const timer = setInterval(() => {
+        reply.textContent = words.slice(0, ++i).join(' ');
+        if (i >= words.length) clearInterval(timer);
+      }, 250);
+    });
+  </script>
+</body>
+</html>

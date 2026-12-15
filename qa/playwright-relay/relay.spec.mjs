@@ -71,19 +71,23 @@ test('muse preset: React-controlled textarea receives prompt, new reply observed
   await expect
     .poll(async () => {
       const rs = await reports(page);
-      return rs.length ? rs[rs.length - 1].payload.text : '';
+      const obs = rs.filter((r) => r.cmd === 'worker_report_result');
+      return obs.length ? obs[obs.length - 1].payload.text : '';
     }, { timeout: 10_000 })
     .toBe('Halo Arjuna, ini balasan baru dari fixture.');
 
-  const rs = await reports(page);
-  // Baseline guard: the old reply is never reported, and no report
-  // carries empty text (the 2026-12-14 empty-reply bug).
+  const rs = (await reports(page)).filter((r) => r.cmd === 'worker_report_result');
+  // Baseline guard: the old reply is never reported as reply text;
+  // heartbeats before the new reply carry empty text.
   for (const r of rs) {
-    expect(r.cmd).toBe('worker_report_result');
-    expect(r.payload.text.trim()).not.toBe('');
     expect(r.payload.text).not.toContain('Balasan lama');
-    expect(r.payload.message_count).toBeGreaterThan(1);
   }
+  expect(rs.some((r) => r.payload.message_count > 1)).toBe(true);
+  // Injection diagnostic: selector click, composer cleared.
+  const diag = (await reports(page)).find((r) => r.cmd === 'worker_report_diag');
+  expect(diag.payload.input_found).toBe(true);
+  expect(diag.payload.submit_action).toContain('clicked-selector');
+  expect(diag.payload.composer_cleared).toBe(true);
 });
 
 test('claude preset: contenteditable composer + stop indicator', async ({ page }) => {
@@ -96,13 +100,13 @@ test('claude preset: contenteditable composer + stop indicator', async ({ page }
   await expect
     .poll(async () => {
       const rs = await reports(page);
-      return rs.length ? rs[rs.length - 1].payload.text : '';
+      const obs = rs.filter((r) => r.cmd === 'worker_report_result');
+      return obs.length ? obs[obs.length - 1].payload.text : '';
     }, { timeout: 10_000 })
     .toBe('Siap, prompt diterima dan dibalas.');
 
-  const rs = await reports(page);
+  const rs = (await reports(page)).filter((r) => r.cmd === 'worker_report_result');
   for (const r of rs) {
-    expect(r.payload.text.trim()).not.toBe('');
     expect(r.payload.text).not.toContain('Balasan lama');
   }
   // The stop button was present while streaming, so at least one
@@ -110,14 +114,47 @@ test('claude preset: contenteditable composer + stop indicator', async ({ page }
   expect(rs.some((r) => r.payload.generating)).toBe(true);
 });
 
-test('selector mismatch: observer reports nothing, never an empty reply', async ({ page }) => {
+test('selector mismatch: heartbeats only, never reply text', async ({ page }) => {
   const { inject, observer } = dumpScripts('muse', 'halo tanpa balasan');
   await page.goto(`file://${path.join(here, 'fixture-empty.html')}`);
   await stubIpc(page);
   await page.evaluate(observer);
   await page.evaluate(inject);
 
-  // Several observer polls pass with no matching message node.
+  // Several observer polls pass with no matching message node. The
+  // observer heartbeats (so Rust's reply timeout can fire) but never
+  // reports reply text — no empty reply can complete the job.
   await page.waitForTimeout(3200);
-  expect(await reports(page)).toEqual([]);
+  const rs = (await reports(page)).filter((r) => r.cmd === 'worker_report_result');
+  expect(rs.length).toBeGreaterThan(2);
+  for (const r of rs) {
+    expect(r.payload.text).toBe('');
+    expect(r.payload.message_count).toBe(0);
+  }
+});
+
+test('muse-calibrated: generalised bubble selector + heuristic send button', async ({ page }) => {
+  const { inject, observer } = dumpScripts('muse-calibrated', 'halooo');
+  await page.goto(`file://${path.join(here, 'fixture-muse-bubble.html')}`);
+  await stubIpc(page);
+  await page.evaluate(observer);
+  await page.evaluate(inject);
+
+  await expect
+    .poll(async () => {
+      const rs = await reports(page);
+      const obs = rs.filter((r) => r.cmd === 'worker_report_result');
+      return obs.length ? obs[obs.length - 1].payload.text : '';
+    }, { timeout: 10_000 })
+    .toBe('Halo juga, prompt sampai dan dibalas.');
+
+  const rs = await reports(page);
+  for (const r of rs.filter((x) => x.cmd === 'worker_report_result')) {
+    expect(r.payload.text).not.toContain('Balasan lama');
+  }
+  // No aria-label on the send button: the heuristic fallback clicked it.
+  const diag = rs.find((r) => r.cmd === 'worker_report_diag');
+  expect(diag.payload.input_found).toBe(true);
+  expect(diag.payload.submit_action).toContain('clicked-heuristic');
+  expect(diag.payload.composer_cleared).toBe(true);
 });
