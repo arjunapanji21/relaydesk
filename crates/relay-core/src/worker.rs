@@ -198,13 +198,19 @@ pub fn init_script_smart() -> String {
 ///
 /// Round 3 (2026-12-15, queue stuck behind a `running` job with no
 /// visibility): when the submit selector matches nothing usable, the
-/// script falls back to a heuristic search — a `button[type=submit]`,
-/// a button whose aria-label/title mentions send/kirim, or the last
-/// visible enabled button inside the composer's form/container — and
-/// it reports what actually happened to `worker_report_diag`
-/// (input found, submit action taken, composer cleared), so the
-/// drawer can show why a job is or is not progressing instead of the
-/// user guessing from a `running` row.
+/// script falls back to a heuristic search and reports what actually
+/// happened to `worker_report_diag`, so the drawer can show why a
+/// job is or is not progressing instead of the user guessing from a
+/// `running` row.
+///
+/// Round 4 (same day, diag read "enter-retry, composer still holds
+/// the prompt"): the native-setter fill left muse.ai's send button
+/// disabled/absent because the synthetic input event is untrusted.
+/// Fill now goes through `execCommand("insertText")` first (trusted
+/// editing pipeline), the heuristic climbs further and accepts
+/// `[role=button]` near the composer, submission retries for ~2.5 s
+/// while the button enables, and the diagnostic lists the candidate
+/// buttons it saw.
 pub fn inject_script(
     driver: &SiteDriverDetail,
     prompt: &str,
@@ -231,7 +237,7 @@ pub fn inject_script(
   var submitSelector = {submit_sel};
   var accountId = {account_json};
   var queueId = {queue_json};
-  function reportDiag(action, cleared) {{
+  function reportDiag(action, cleared, detail) {{
     try {{
       window.__TAURI_INTERNALS__.invoke("worker_report_diag", {{
         payload: {{
@@ -239,13 +245,28 @@ pub fn inject_script(
           queue_id: queueId,
           input_found: !!input,
           submit_action: action,
-          composer_cleared: cleared
+          composer_cleared: cleared,
+          detail: detail || ""
         }}
       }});
     }} catch (e) {{}}
   }}
-  if (!input) {{ reportDiag("input-not-found", false); return "input-not-found"; }}
+  if (!input) {{ reportDiag("input-not-found", false, ""); return "input-not-found"; }}
+  function composerText() {{
+    return input.isContentEditable
+      ? (input.innerText || "")
+      : (input.value || "");
+  }}
+  // Fill the composer. execCommand("insertText") goes through the
+  // browser's real editing pipeline: it fires trusted beforeinput/
+  // input events that frameworks recognise, which enables the send
+  // button. The native-setter path (round 2) set the value but the
+  // synthetic InputEvent was untrusted — on muse.ai the send button
+  // stayed disabled/absent and Enter did nothing (2026-12-15 diag:
+  // "enter-retry, composer still holds the prompt"). Native setter
+  // remains as fallback when execCommand does not take.
   input.focus();
+  var fillMethod = "execCommand";
   if (input.isContentEditable) {{
     var sel = window.getSelection();
     var range = document.createRange();
@@ -254,43 +275,73 @@ pub fn inject_script(
     sel.addRange(range);
     document.execCommand("insertText", false, text);
   }} else {{
-    var proto = input.tagName === "TEXTAREA"
-      ? window.HTMLTextAreaElement.prototype
-      : window.HTMLInputElement.prototype;
-    var setter = Object.getOwnPropertyDescriptor(proto, "value").set;
-    setter.call(input, text);
-    input.dispatchEvent(new InputEvent("input", {{
-      bubbles: true, data: text, inputType: "insertText"
-    }}));
-  }}
-  function composerText() {{
-    return input.isContentEditable
-      ? (input.innerText || "")
-      : (input.value || "");
+    try {{ input.select(); }} catch (e) {{}}
+    var inserted = false;
+    try {{ inserted = document.execCommand("insertText", false, text); }} catch (e) {{}}
+    if (!inserted || composerText() !== text) {{
+      fillMethod = "native-setter";
+      var proto = input.tagName === "TEXTAREA"
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      var setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+      setter.call(input, text);
+      input.dispatchEvent(new InputEvent("input", {{
+        bubbles: true, data: text, inputType: "insertText"
+      }}));
+      input.dispatchEvent(new Event("change", {{ bubbles: true }}));
+    }}
   }}
   function usable(btn) {{
-    return btn && !btn.disabled && btn.getClientRects().length;
+    return btn && !btn.disabled &&
+      btn.getAttribute("aria-disabled") !== "true" &&
+      btn.getClientRects().length;
+  }}
+  function describe(btn) {{
+    var label = btn.getAttribute("aria-label") || btn.getAttribute("title") || "";
+    var id = btn.id ? '#' + btn.id : '';
+    var cls = (btn.className && typeof btn.className === "string")
+      ? "." + btn.className.trim().split(/\s+/).slice(0, 2).join(".") : "";
+    return btn.tagName.toLowerCase() + id + cls +
+      (label ? "[" + label.slice(0, 24) + "]" : "") +
+      (btn.disabled ? "(disabled)" : "");
+  }}
+  var seenButtons = [];
+  function nearComposer(btn) {{
+    var a = input.getBoundingClientRect();
+    var b = btn.getBoundingClientRect();
+    return Math.abs((b.top + b.height / 2) - (a.top + a.height / 2)) < 240 &&
+      b.left > a.left - 80;
   }}
   function heuristicButton() {{
-    var scope = input.form || input.closest("form") || input.parentElement;
+    seenButtons = [];
+    var scope = input.parentElement;
     var hops = 0;
-    while (scope && hops < 4) {{
-      var typed = scope.querySelector('button[type="submit"]');
-      if (usable(typed)) return typed;
-      var buttons = scope.querySelectorAll("button");
+    while (scope && hops < 8) {{
+      var buttons = scope.querySelectorAll(
+        'button, [role="button"], input[type="submit"]');
       var lastUsable = null;
       for (var i = 0; i < buttons.length; i++) {{
-        if (!usable(buttons[i])) continue;
-        var label = ((buttons[i].getAttribute("aria-label") || "") + " " +
-          (buttons[i].getAttribute("title") || "")).toLowerCase();
-        if (label.indexOf("send") !== -1 || label.indexOf("kirim") !== -1) {{
-          return buttons[i];
+        var btn = buttons[i];
+        if (seenButtons.indexOf(btn) === -1) seenButtons.push(btn);
+        if (!usable(btn) || !nearComposer(btn)) continue;
+        var label = ((btn.getAttribute("aria-label") || "") + " " +
+          (btn.getAttribute("title") || "")).toLowerCase();
+        if (label.indexOf("send") !== -1 || label.indexOf("kirim") !== -1 ||
+            btn.type === "submit") {{
+          return btn;
         }}
-        lastUsable = buttons[i];
+        lastUsable = btn;
       }}
       if (lastUsable && hops >= 1) return lastUsable;
       scope = scope.parentElement;
       hops++;
+    }}
+    // Document-wide label search as a last resort.
+    var all = document.querySelectorAll('button, [role="button"]');
+    for (var j = 0; j < all.length; j++) {{
+      var l = ((all[j].getAttribute("aria-label") || "")).toLowerCase();
+      if ((l.indexOf("send") !== -1 || l.indexOf("kirim") !== -1) &&
+          usable(all[j])) return all[j];
     }}
     return null;
   }}
@@ -309,13 +360,32 @@ pub fn inject_script(
     }});
     return "enter";
   }}
-  var action = submit();
-  setTimeout(function () {{
-    if (composerText().indexOf(text) !== -1) action = submit() + "-retry";
+  // The send button often enables only after the framework state
+  // updates, so keep trying for a few seconds instead of one retry.
+  var attempts = [0, 400, 900, 1600, 2500];
+  var action = "none";
+  var diagReported = false;
+  attempts.forEach(function (delay, idx) {{
     setTimeout(function () {{
-      reportDiag(action, composerText().indexOf(text) === -1);
-    }}, 700);
-  }}, 900);
+      if (composerText().indexOf(text) === -1) {{
+        if (!diagReported) {{
+          diagReported = true;
+          reportDiag(action, true, "fill=" + fillMethod);
+        }}
+        return;
+      }}
+      action = submit() + (idx ? "-retry" + idx : "");
+      if (idx === attempts.length - 1) {{
+        setTimeout(function () {{
+          if (diagReported) return;
+          diagReported = true;
+          var detail = "fill=" + fillMethod + " buttons=" +
+            seenButtons.slice(0, 6).map(describe).join(", ");
+          reportDiag(action, composerText().indexOf(text) === -1, detail);
+        }}, 700);
+      }}
+    }}, delay);
+  }});
   return "injected";
 }})();
 "#,
