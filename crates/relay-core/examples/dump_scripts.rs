@@ -4,7 +4,10 @@
 //!
 //! Usage: cargo run --example dump_scripts -- <preset> <prompt>
 //! Presets mirror the migrations/001_init.sql seeds (+003 for muse):
-//! muse, chatgpt, claude, gemini, perplexity, universal.
+//! muse, chatgpt, claude, gemini, perplexity, universal — plus
+//! `muse-calibrated`, the picker-calibrated selectors from Arjuna's
+//! real muse.ai account view (2026-12-15, nth-of-type generalised
+//! away, submit left to the heuristic fallback).
 
 use relay_core::types::SiteDriverDetail;
 use relay_core::worker::{inject_script, observer_script};
@@ -17,6 +20,15 @@ fn preset(id: &str) -> SiteDriverDetail {
             "textarea, [contenteditable=\"true\"]",
             Some("button[aria-label*=\"Send\" i], button[aria-label*=\"Kirim\" i]"),
             "[data-message-author=\"assistant\"], article",
+            None,
+            3000,
+        ),
+        "muse-calibrated" => (
+            "Muse AI (calibrated)",
+            "https://muse.ai/",
+            "textarea.text-text-primary.block",
+            None,
+            "div.hatch-chat-groupable-bubble.rounded-22",
             None,
             3000,
         ),
@@ -85,7 +97,7 @@ fn main() {
     let prompt = args.get(2).map(|s| s.as_str()).unwrap_or("halo");
     let driver = preset(preset_id);
     let out = serde_json::json!({
-        "inject": inject_script(&driver, prompt),
+        "inject": inject_script(&driver, prompt, "acc-fixture", "q-fixture"),
         "observer": observer_script(&driver, "acc-test", "q-test"),
     });
     println!("{out}");
