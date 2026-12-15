@@ -179,6 +179,22 @@ export function listQueue(): Promise<QueueItem[]> {
   return invoke<QueueItem[]>("list_queue_cmd");
 }
 
+export interface WorkerDiag {
+  queue_id: string;
+  input_found: boolean;
+  submit_action: string;
+  composer_cleared: boolean;
+  at_ms: number;
+}
+
+export function getWorkerDiag(accountId: string): Promise<WorkerDiag | null> {
+  return invoke<WorkerDiag | null>("get_worker_diag_cmd", { accountId });
+}
+
+export function cancelQueueItem(queueId: string): Promise<void> {
+  return invoke<void>("cancel_queue_item_cmd", { queueId });
+}
+
 export function dispatch(
   threadId: string,
   rawText: string,
