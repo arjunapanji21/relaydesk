@@ -161,6 +161,8 @@ struct ReportPayload {
     text: String,
     hrefs: Vec<String>,
     #[serde(default)]
+    images: Vec<String>,
+    #[serde(default)]
     message_count: usize,
 }
 
@@ -505,13 +507,15 @@ fn dispatch_cmd(
 fn message_for_queue(db: &Connection, queue_id: &str) -> Option<Message> {
     db.query_row(
         "SELECT m.id, m.thread_id, m.direction, m.sender_alias, m.target_directive, \
-         m.content_text, m.extracted_urls_json, m.status, m.error_reason, m.created_at, m.completed_at \
+         m.content_text, m.extracted_urls_json, m.status, m.error_reason, m.created_at, m.completed_at, m.images_json \
          FROM messages m JOIN worker_queue q ON q.message_id = m.id WHERE q.id = ?1",
         [queue_id],
         |row| {
             let urls_json: String = row.get(6)?;
             let extracted_urls: Vec<relay_core::ExtractedUrl> =
                 serde_json::from_str(&urls_json).unwrap_or_default();
+            let images_json: String = row.get(11)?;
+            let images: Vec<String> = serde_json::from_str(&images_json).unwrap_or_default();
             Ok(Message {
                 id: row.get(0)?,
                 thread_id: row.get(1)?,
@@ -520,6 +524,7 @@ fn message_for_queue(db: &Connection, queue_id: &str) -> Option<Message> {
                 target_directive: row.get(4)?,
                 content_text: row.get(5)?,
                 extracted_urls,
+                images,
                 status: row.get(7)?,
                 error_reason: row.get(8)?,
                 created_at: row.get(9)?,
@@ -962,6 +967,7 @@ fn worker_report_result(
                 generating: payload.generating,
                 text: payload.text.clone(),
                 hrefs: payload.hrefs.clone(),
+                images: payload.images.clone(),
             },
             now_ms(),
         );
@@ -990,7 +996,7 @@ fn worker_report_result(
         let urls = merge_extracted_urls(&payload.text, &payload.hrefs);
         let completed_message = {
             let db = lock_db(&state)?;
-            complete_queue_item(&db, &payload.queue_id, &payload.text, &urls)
+            complete_queue_item(&db, &payload.queue_id, &payload.text, &urls, &payload.images)
                 .map_err(|e| e.to_string())?;
             message_for_queue(&db, &payload.queue_id)
         };

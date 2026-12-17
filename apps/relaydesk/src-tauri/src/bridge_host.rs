@@ -427,6 +427,7 @@ pub fn broadcast_chat_message(app: &AppHandle, message: &relay_core::Message) {
             sender_alias: message.sender_alias.clone(),
             text: message.content_text.clone(),
             extracted_urls: message.extracted_urls.clone(),
+            images: message.images.clone(),
             created_at: message.created_at,
         },
     );
