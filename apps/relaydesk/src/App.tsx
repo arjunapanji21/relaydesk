@@ -765,7 +765,7 @@ export default function App() {
         </aside>
       )}
 
-      <main className="relative flex min-w-0 flex-1 flex-col">
+      <main className={`relative flex min-w-0 flex-1 flex-col ${sidebarOpen ? "" : "pl-14"}`}>
         {!sidebarOpen && (
           <button type="button" aria-label="Expand sidebar" onClick={() => setSidebarOpen(true)}
             className="absolute left-3 top-3 z-10 rounded-lg border border-border-subtle bg-surface p-1.5 text-text-secondary hover:bg-elevated">
