@@ -212,6 +212,13 @@ pub fn init_script_smart() -> String {
 /// while the button enables, and the diagnostic lists the candidate
 /// buttons it saw.
 ///
+/// Round 7 (2026-12-17, Arjuna's direction after the heuristic
+/// clicked Attach and opened Finder; diag "clicked-heuristic-
+/// retry4, fill=execCommand, buttons=[Attach file]"): sending is
+/// Enter-only — fill the input, press Enter, read the reply
+/// bubble, send it back. All button clicking (selector and
+/// heuristic) is removed.
+///
 /// Round 5 (same day, diag read "fill=native-setter,
 /// buttons=[Attach file], div.backdrop-blur"): on macOS the worker
 /// webview is WKWebView, where execCommand did not take in the
@@ -231,10 +238,6 @@ pub fn inject_script(
     let prompt_json = serde_json::to_string(prompt).unwrap_or_default();
     let account_json = serde_json::to_string(account_id).unwrap_or_default();
     let queue_json = serde_json::to_string(queue_id).unwrap_or_default();
-    let submit_sel = match &driver.submit_selector {
-        Some(sel) => serde_json::to_string(sel).unwrap_or_default(),
-        None => "null".to_string(),
-    };
     format!(
         r#"(function () {{
   var candidates = document.querySelectorAll({input_sel});
@@ -244,7 +247,6 @@ pub fn inject_script(
   }}
   if (!input && candidates.length) input = candidates[0];
   var text = {prompt_json};
-  var submitSelector = {submit_sel};
   var accountId = {account_json};
   var queueId = {queue_json};
   function reportDiag(action, cleared, detail) {{
@@ -335,108 +337,14 @@ pub fn inject_script(
       }}
     }}
   }}
-  function usable(btn) {{
-    return btn && !btn.disabled &&
-      btn.getAttribute("aria-disabled") !== "true" &&
-      btn.getClientRects().length;
-  }}
-  function describe(btn) {{
-    var label = btn.getAttribute("aria-label") || btn.getAttribute("title") || "";
-    var id = btn.id ? '#' + btn.id : '';
-    var cls = (btn.className && typeof btn.className === "string")
-      ? "." + btn.className.trim().split(/\s+/).slice(0, 2).join(".") : "";
-    return btn.tagName.toLowerCase() + id + cls +
-      (label ? "[" + label.slice(0, 24) + "]" : "") +
-      (btn.disabled ? "(disabled)" : "");
-  }}
-  var seenButtons = [];
-  function nearComposer(btn) {{
-    var a = input.getBoundingClientRect();
-    var b = btn.getBoundingClientRect();
-    return Math.abs((b.top + b.height / 2) - (a.top + a.height / 2)) < 240 &&
-      b.left > a.left - 80;
-  }}
-  function heuristicButton() {{
-    seenButtons = [];
-    var scope = input.parentElement;
-    var hops = 0;
-    while (scope && hops < 8) {{
-      var buttons = scope.querySelectorAll(
-        'button, [role="button"], input[type="submit"]');
-      var lastUsable = null;
-      for (var i = 0; i < buttons.length; i++) {{
-        var btn = buttons[i];
-        if (seenButtons.indexOf(btn) === -1) seenButtons.push(btn);
-        if (!usable(btn) || !nearComposer(btn)) continue;
-        var label = ((btn.getAttribute("aria-label") || "") + " " +
-          (btn.getAttribute("title") || "")).toLowerCase();
-        if (label.indexOf("send") !== -1 || label.indexOf("kirim") !== -1 ||
-            btn.type === "submit") {{
-          return btn;
-        }}
-        // Never fall back to an attach/mic/emoji control: with the
-        // send button in a portal, Attach is the only ancestor
-        // button and clicking it does nothing (round 5 fixture).
-        if (label.indexOf("attach") !== -1 || label.indexOf("mic") !== -1 ||
-            label.indexOf("emoji") !== -1 || label.indexOf("voice") !== -1 ||
-            label.indexOf("upload") !== -1 || label.indexOf("file") !== -1 ||
-            (btn.textContent || "").trim() === "+") {{
-          continue;
-        }}
-        lastUsable = btn;
-      }}
-      if (lastUsable && hops >= 1) return lastUsable;
-      scope = scope.parentElement;
-      hops++;
-    }}
-    // Document-wide scan: the send button may live in a portal
-    // outside the composer's ancestors (round 4 saw only an Attach
-    // button and a backdrop div near the composer). Collect every
-    // visible button-like element near the composer by position,
-    // record them for the diagnostic, then prefer a send/kirim
-    // label, else the rightmost icon-only button that is not an
-    // attach/mic/emoji control.
-    var all = document.querySelectorAll('button, [role="button"]');
-    var near = [];
-    for (var j = 0; j < all.length; j++) {{
-      if (!all[j].getClientRects().length) continue;
-      if (!nearComposer(all[j])) continue;
-      near.push(all[j]);
-      if (seenButtons.indexOf(all[j]) === -1) seenButtons.push(all[j]);
-    }}
-    var iconOnly = null;
-    for (var k = 0; k < near.length; k++) {{
-      var cand = near[k];
-      if (!usable(cand)) continue;
-      var lab = ((cand.getAttribute("aria-label") || "") + " " +
-        (cand.getAttribute("title") || "")).toLowerCase();
-      if (lab.indexOf("send") !== -1 || lab.indexOf("kirim") !== -1) {{
-        return cand;
-      }}
-      if (lab.indexOf("attach") !== -1 || lab.indexOf("mic") !== -1 ||
-          lab.indexOf("emoji") !== -1 || lab.indexOf("voice") !== -1 ||
-          lab.indexOf("upload") !== -1 || lab.indexOf("file") !== -1) {{
-        continue;
-      }}
-      var txt = (cand.textContent || "").trim();
-      if (txt.length <= 2) {{
-        if (!iconOnly ||
-            cand.getBoundingClientRect().left >
-              iconOnly.getBoundingClientRect().left) {{
-          iconOnly = cand;
-        }}
-      }}
-    }}
-    if (iconOnly) return iconOnly;
-    return null;
-  }}
+  // Send with Enter only (Arjuna, 2026-12-17): input filled ->
+  // press Enter -> read the reply bubble -> back to the relay
+  // chat. Button clicking is gone entirely: the heuristic kept
+  // finding only the Attach button near muse.ai's composer and
+  // clicking it opened Finder (diag: "clicked-heuristic-retry4,
+  // buttons=[Attach file]"). No send button, no stop button.
   function submit() {{
-    if (submitSelector) {{
-      var btn = document.querySelector(submitSelector);
-      if (usable(btn)) {{ btn.click(); return "clicked-selector"; }}
-    }}
-    var fallback = heuristicButton();
-    if (fallback) {{ fallback.click(); return "clicked-heuristic"; }}
+    input.focus();
     ["keydown", "keypress", "keyup"].forEach(function (type) {{
       var ev = new KeyboardEvent(type, {{
         key: "Enter", code: "Enter",
@@ -455,8 +363,8 @@ pub fn inject_script(
     }});
     return "enter";
   }}
-  // The send button often enables only after the framework state
-  // updates, so keep trying for a few seconds instead of one retry.
+  // Framework state may lag the fill, so keep pressing Enter for a
+  // few seconds until the composer clears.
   var attempts = [0, 400, 900, 1600, 2500];
   var action = "none";
   var diagReported = false;
@@ -474,9 +382,8 @@ pub fn inject_script(
         setTimeout(function () {{
           if (diagReported) return;
           diagReported = true;
-          var detail = "fill=" + fillMethod + " buttons=" +
-            seenButtons.slice(0, 8).map(describe).join(", ");
-          reportDiag(action, composerText().indexOf(text) === -1, detail);
+          reportDiag(action, composerText().indexOf(text) === -1,
+            "fill=" + fillMethod);
         }}, 700);
       }}
     }}, delay);
@@ -486,7 +393,6 @@ pub fn inject_script(
 "#,
         input_sel = input_sel,
         prompt_json = prompt_json,
-        submit_sel = submit_sel,
         account_json = account_json,
         queue_json = queue_json
     )
@@ -667,7 +573,9 @@ mod tests {
         let d = driver();
         let s = inject_script(&d, "say \"hi\"\nnew line", "acc-1", "q-1");
         assert!(s.contains("#prompt-textarea"));
-        assert!(s.contains("send-button"));
+        // Enter-only sending (round 7): no button clicking at all.
+        assert!(!s.contains("send-button"));
+        assert!(!s.contains(".click()"));
         // JSON-escaped: no raw newline or unescaped quote inside the literal.
         assert!(s.contains("say \\\"hi\\\"\\nnew line"));
         assert!(s.contains("execCommand"));
@@ -678,15 +586,14 @@ mod tests {
     }
 
     #[test]
-    fn inject_script_falls_back_to_enter_without_submit_selector() {
-        let mut d = driver();
-        d.submit_selector = None;
+    fn inject_script_sends_with_enter_only() {
+        let d = driver();
         let s = inject_script(&d, "hello", "acc-1", "q-1");
-        assert!(s.contains("submitSelector = null"));
         assert!(s.contains("KeyboardEvent"));
         assert!(s.contains("\"Enter\""));
-        // Heuristic submit fallback + diagnostics report.
-        assert!(s.contains("heuristicButton"));
+        assert!(s.contains("keyCode"), "forced for WebKit");
+        assert!(!s.contains("heuristicButton"));
+        assert!(!s.contains(".click()"), "never clicks Attach/send buttons");
         assert!(s.contains("worker_report_diag"));
         assert!(s.contains("acc-1"));
     }
