@@ -10,11 +10,15 @@
 // instead of showing a fake "connected" state.
 import { useCallback, useEffect, useState } from "react";
 import {
+  AlertTriangle,
+  Check,
+  Copy,
   Globe,
   KeyRound,
   Network,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Shield,
   ShieldAlert,
@@ -31,6 +35,7 @@ import {
   listBypassDomains,
   listTunnelProfiles,
   listWorkerRouting,
+  recheckTunnelEnvironment,
   removeBypassDomain,
   resetKillSwitch,
   setDefaultTunnelProfile,
@@ -53,6 +58,34 @@ function formatTime(ms: number): string {
     minute: "2-digit",
     second: "2-digit",
   });
+}
+
+
+function CopyCommand({ command }: { command: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[12.5px]">{command}</code>
+      <button type="button" aria-label={`Salin perintah ${command}`} title="Salin"
+        onClick={() => { navigator.clipboard?.writeText(command).catch(() => undefined); setCopied(true); }}
+        className="rounded p-1 text-text-secondary hover:bg-elevated">
+        {copied ? <Check size={13} strokeWidth={1.5} /> : <Copy size={13} strokeWidth={1.5} />}
+      </button>
+    </span>
+  );
+}
+
+function CheckItem({ ok, label, hint }: { ok: boolean; label: string; hint: string }) {
+  return (
+    <li className="flex items-start gap-2 text-[13px]">
+      {ok
+        ? <Check size={15} strokeWidth={1.5} className="mt-0.5 shrink-0 text-status-emerald" />
+        : <AlertTriangle size={15} strokeWidth={1.5} className="mt-0.5 shrink-0 text-status-amber" />}
+      <span className="text-text-secondary">
+        <span className="font-medium text-text-primary">{label}</span> — {hint}
+      </span>
+    </li>
+  );
 }
 
 function ProfileStatusPill({ status }: { status: TunnelProfile["status"] }) {
@@ -242,6 +275,75 @@ export default function TunnelView() {
         </div>
       ) : (
         <>
+
+          {/* Panduan setup — langkah demi langkah, status live. */}
+          <section className="mt-4 rounded-lg border border-border-subtle bg-surface p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-[13px] font-semibold">Panduan setup tunnel</h2>
+              <button type="button" disabled={busy !== null}
+                onClick={() => runAction("recheck", async () => setStatus(await recheckTunnelEnvironment()))}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle px-2.5 py-1 text-[13px] text-text-secondary hover:bg-elevated disabled:opacity-50">
+                <RefreshCw size={14} strokeWidth={1.5} /> Periksa ulang
+              </button>
+            </div>
+            <ul className="mt-3 space-y-1.5">
+              <CheckItem ok={status?.wireproxy === "installed"} label="wireproxy terpasang"
+                hint={status?.wireproxy === "installed" ? "binary ditemukan di PATH." : "belum ditemukan — ikuti Langkah 1, lalu klik Periksa ulang."} />
+              <CheckItem ok={status?.secret_store === "local_encrypted_file"} label="Penyimpanan secret siap"
+                hint="secret profil tersimpan terenkripsi lokal (AES-256-GCM, kunci master file 0600 di folder data aplikasi) — bukan OS Keychain." />
+              <CheckItem ok={profiles.some((pr) => pr.secret_state === "stored")} label="Profil dengan secret tersimpan"
+                hint={profiles.some((pr) => pr.secret_state === "stored") ? "ada profil siap start." : "belum ada — buat profil di Langkah 3 (profil lama tanpa secret harus dibuat ulang)."} />
+              <CheckItem ok={!!status?.session} label="Tunnel berjalan"
+                hint={status?.session ? `${status.session.profile_name} aktif.` : "belum ada sesi aktif — start dari daftar profil."} />
+              <CheckItem ok={!!status?.session?.exit_country} label="Negara exit terverifikasi"
+                hint={status?.session?.exit_country ? `exit teramati ${status.session.exit_country}.` : "belum teramati; worker yang mewajibkan exit US diblokir (fail-closed) sampai terverifikasi."} />
+            </ul>
+            <ol className="mt-4 list-decimal space-y-3 pl-5 text-[13px] leading-relaxed text-text-secondary">
+              <li>
+                <span className="font-medium text-text-primary">Install wireproxy.</span>{" "}
+                macOS: <CopyCommand command="brew install wireproxy" />. Alternatif: unduh binary dari{" "}
+                <span className="font-mono text-[12.5px]">github.com/pufferffish/wireproxy</span> (Releases),
+                lalu letakkan di folder yang ada di PATH, mis. <CopyCommand command="sudo mv wireproxy /usr/local/bin/" />.
+                Windows: unduh <span className="font-mono text-[12.5px]">wireproxy.exe</span> dari Releases dan tambahkan foldernya ke PATH.
+                Linux: unduh binary dari Releases ke <span className="font-mono text-[12.5px]">/usr/local/bin</span>.
+                Setelah install klik <span className="font-medium text-text-primary">Periksa ulang</span>; bila tetap tidak ditemukan,
+                tutup dan buka lagi RelayDesk agar PATH dibaca ulang.
+              </li>
+              <li>
+                <span className="font-medium text-text-primary">Siapkan konfigurasi WireGuard.</span>{" "}
+                Dari provider VPN/VPS Anda, ambil file <span className="font-mono text-[12.5px]">.conf</span> yang berisi
+                <span className="font-mono text-[12.5px]"> PrivateKey</span>, <span className="font-mono text-[12.5px]">Peer</span>, dan
+                <span className="font-mono text-[12.5px]"> Endpoint</span> server negara tujuan (mis. US).
+                Jangan pernah membagikan PrivateKey ke siapa pun.
+              </li>
+              <li>
+                <span className="font-medium text-text-primary">Buat profil di bawah.</span>{" "}
+                Klik New profile, isi nama, port SOCKS lokal (default 25344, ganti bila bentrok),
+                negara yang diharapkan (mis. US), tempel isi .conf, lalu Create profile.
+                Centang <span className="font-medium text-text-primary">Default US tunnel</span> bila profil ini yang dipakai
+                worker US Tunnel secara default. Secret langsung tersimpan terenkripsi lokal, bukan plaintext.
+              </li>
+              <li>
+                <span className="font-medium text-text-primary">Start dan verifikasi.</span>{" "}
+                Klik Start pada profil. RelayDesk menjalankan wireproxy, menunggu port SOCKS5 menjawab,
+                lalu memeriksa negara exit. Bila negara teramati berbeda dari yang diharapkan, tunnel
+                dihentikan (fail-closed) — periksa server pada .conf Anda.
+              </li>
+              <li>
+                <span className="font-medium text-text-primary">Arahkan worker.</span>{" "}
+                Di Per-worker routing, ubah worker ke US Tunnel dan pilih profilnya, atau pakai
+                Smart Auto-Bypass untuk domain tertentu saja. Kill switch: bila tunnel mati di tengah,
+                dispatch worker tunnel diblokir sampai Anda me-reset-nya — traffic tidak pernah bocor ke Direct.
+              </li>
+            </ol>
+            <div className="mt-4 rounded-lg bg-elevated px-3 py-2 text-[12px] leading-relaxed text-text-secondary">
+              <span className="font-medium text-text-primary">Troubleshooting:</span>{" "}
+              wireproxy tidak ditemukan setelah install → Periksa ulang, lalu restart aplikasi bila perlu.
+              Negara exit tidak cocok → .conf menunjuk server negara lain. Port bentrok → ganti port profil
+              (1024–65535). Profil lama bertanda tanpa secret → hapus dan buat ulang agar secret tersimpan.
+            </div>
+          </section>
+
           {/* Environment — what this machine can actually do. */}
           <section className="mt-4 rounded-lg border border-border-subtle bg-surface p-4">
             <h2 className="text-[13px] font-semibold">Environment</h2>
@@ -259,14 +361,10 @@ export default function TunnelView() {
               </li>
               <li className="flex items-center gap-2">
                 <KeyRound size={15} strokeWidth={1.5} />
-                OS keychain:{" "}
-                {status?.keychain_available ? (
-                  <span className="text-status-emerald">available</span>
-                ) : (
-                  <span className="text-status-amber">
-                    unavailable — profiles are stored without secrets
-                  </span>
-                )}
+                Penyimpanan secret:{" "}
+                <span className="text-status-emerald">
+                  terenkripsi lokal (AES-256-GCM) — bukan OS Keychain
+                </span>
               </li>
               <li className="flex items-center gap-2">
                 <Globe size={15} strokeWidth={1.5} />
@@ -282,10 +380,10 @@ export default function TunnelView() {
               </li>
             </ul>
             <p className="mt-2 text-[12px] leading-relaxed text-text-secondary">
-              A real tunnel needs your own WireGuard config and a wireproxy
-              binary. Nothing here fakes a connection: a profile without a
-              stored secret cannot start, and a tunnel whose exit country
-              cannot be verified blocks geo-locked dispatch.
+              Tunnel nyata butuh konfigurasi WireGuard Anda sendiri dan binary
+              wireproxy. Tidak ada koneksi palsu di sini: profil tanpa secret
+              tersimpan tidak bisa start, dan tunnel yang negara exit-nya tidak
+              terverifikasi memblokir dispatch geo-locked.
             </p>
             <div className="mt-3 flex flex-wrap gap-2">
               {status?.kill_switch === "triggered" && (
@@ -425,9 +523,9 @@ export default function TunnelView() {
                   Default US tunnel
                 </label>
                 <p className="text-[12px] leading-relaxed text-text-secondary">
-                  The config is validated for structure and then discarded —
-                  no OS keychain is available on this machine, so the secret
-                  is not stored and this profile cannot start a tunnel yet.
+                  Konfigurasi divalidasi lalu tersimpan terenkripsi lokal
+                  (AES-256-GCM, kunci master file 0600 — bukan OS Keychain).
+                  Plaintext tidak pernah ditulis ke database atau log.
                 </p>
                 <button
                   type="button"
@@ -442,9 +540,8 @@ export default function TunnelView() {
 
             {profiles.length === 0 ? (
               <p className="mt-3 rounded-lg bg-elevated px-2 py-2 text-[13px] text-text-secondary">
-                No tunnel profiles yet. Create one to define a BYOK tunnel —
-                it stays disconnected until a secret can be stored and
-                wireproxy is installed.
+                Belum ada profil tunnel. Ikuti Panduan setup di atas, lalu buat
+                profil BYOK Anda — secret-nya tersimpan terenkripsi lokal.
               </p>
             ) : (
               <ul className="mt-3 space-y-2">
@@ -481,7 +578,7 @@ export default function TunnelView() {
                           </span>
                         ) : (
                           <span className="text-status-amber">
-                            No secret stored — no OS keychain on this machine
+                            Secret belum tersimpan — buat ulang profil ini agar secret terenkripsi
                           </span>
                         )}
                       </p>
