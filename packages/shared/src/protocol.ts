@@ -39,6 +39,7 @@ export interface MessageView {
   target_directive: string | null;
   content_text: string;
   extracted_urls: ExtractedUrl[];
+  images?: string[];
   status: string;
   error_reason: string | null;
   created_at: number;
@@ -84,6 +85,7 @@ export type BridgeWireMessage =
       senderAlias: string;
       text: string;
       extractedUrls: ExtractedUrl[];
+      images?: string[];
       createdAt: number;
     }
   | {
