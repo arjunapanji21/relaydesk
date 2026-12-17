@@ -59,6 +59,7 @@ export interface Message {
   target_directive: string | null;
   content_text: string;
   extracted_urls: ExtractedUrl[];
+  images?: string[];
   status: "queued" | "dispatched" | "completed" | "failed";
   error_reason: string | null;
   created_at: number;
