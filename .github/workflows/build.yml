@@ -86,3 +86,23 @@ jobs:
             apps/relaydesk/src-tauri/target/release/bundle/appimage/*.AppImage
             apps/relaydesk/src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: error
+
+  playwright-relay:
+    name: Playwright relay fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Playwright
+        working-directory: qa/playwright-relay
+        run: |
+          npm install
+          npx playwright install --with-deps chromium
+      - name: Run relay fixture tests
+        working-directory: qa/playwright-relay
+        run: npx playwright test
