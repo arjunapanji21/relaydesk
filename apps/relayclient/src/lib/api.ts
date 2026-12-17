@@ -31,6 +31,7 @@ export interface CachedMessage {
   sender_alias: string;
   content_text: string;
   extracted_urls: { url: string; domain: string }[];
+  images?: string[];
   sync_status: "pending_upload" | "synced" | "failed";
   created_at: number;
 }
