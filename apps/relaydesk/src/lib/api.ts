@@ -24,6 +24,8 @@ export interface Thread {
   is_pinned: boolean;
   created_at: number;
   updated_at: number;
+  preview?: string | null;
+  unread_count?: number;
 }
 
 export interface Worker {
@@ -36,6 +38,9 @@ export interface Worker {
   status: string;
   is_enabled: boolean;
   last_used_at: number | null;
+  health_status?: string;
+  health_detail?: string | null;
+  health_checked_at?: number | null;
 }
 
 export interface SiteDriver {
@@ -76,6 +81,7 @@ export interface QueueItem {
   started_at: number | null;
   finished_at: number | null;
   alias: string | null;
+  attempt_count?: number;
 }
 
 export interface DispatchTarget {
@@ -564,3 +570,33 @@ export function getCustomSelectors(
     accountId,
   });
 }
+
+// ---------------------------------------------------------------------------
+// 2026-12-17 — prototype UI + reliability commands.
+// ---------------------------------------------------------------------------
+export interface DispatchDiag {
+  id: string; account_id: string; queue_id: string;
+  input_found: boolean; submit_action: string; composer_cleared: boolean;
+  detail: string; created_at: number;
+}
+export interface ProfileView {
+  has_profile: boolean; name: string; email: string;
+  app_lock_enabled: boolean; auto_lock_minutes: number;
+  notifications_enabled: boolean; onboarding_done: boolean;
+}
+export const createThread = (title: string) => invoke<Thread>("create_thread_cmd", { title });
+export const renameThread = (threadId: string, title: string) => invoke<void>("rename_thread_cmd", { threadId, title });
+export const deleteThread = (threadId: string) => invoke<boolean>("delete_thread_cmd", { threadId });
+export const markThreadRead = (threadId: string) => invoke<void>("mark_thread_read_cmd", { threadId });
+export const searchMessages = (threadId: string, query: string) => invoke<Message[]>("search_messages_cmd", { threadId, query });
+export const updateDriverStability = (driverId: string, stabilityMs: number) => invoke<void>("update_driver_stability_cmd", { driverId, stabilityMs });
+export const getWorkerDiags = (accountId: string) => invoke<DispatchDiag[]>("get_worker_diags_cmd", { accountId });
+export const checkWorkerHealth = (accountId: string) => invoke<string>("check_worker_health_cmd", { accountId });
+export const getProfile = () => invoke<ProfileView>("get_profile_cmd");
+export const createProfile = (name: string, email: string, password: string) => invoke<ProfileView>("create_profile_cmd", { name, email, password });
+export const updateProfile = (name: string, email: string) => invoke<ProfileView>("update_profile_cmd", { name, email });
+export const verifyLocalPassword = (password: string) => invoke<boolean>("verify_local_password_cmd", { password });
+export const changeLocalPassword = (current: string, newPassword: string) => invoke<void>("change_local_password_cmd", { current, newPassword });
+export const setAppSetting = (key: string, value: string) => invoke<ProfileView>("set_app_setting_cmd", { key, value });
+export const exportDatabase = (path: string) => invoke<string>("export_database_cmd", { path });
+export const importDatabase = (path: string) => invoke<string>("import_database_cmd", { path });
