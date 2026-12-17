@@ -14,6 +14,7 @@ export const SHORTCUTS: ShortcutRow[] = [
   { keys: "Ctrl / Cmd + 3", action: "Switch to Tunnel Manager" },
   { keys: "Ctrl / Cmd + 4", action: "Switch to Mobile Pairing" },
   { keys: "Ctrl / Cmd + K", action: "Open command palette" },
+  { keys: "Ctrl / Cmd + ,", action: "Buka Pengaturan" },
   { keys: "/", action: "Focus the chat composer" },
   { keys: "?", action: "Show this shortcuts list" },
   { keys: "Esc", action: "Close drawer, palette, or this list" },

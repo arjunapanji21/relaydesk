@@ -9,11 +9,13 @@
 // credentials — sign-in happens natively inside the webview, and the
 // host detects it automatically (login-state probe in lib.rs).
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Crosshair, Eye, EyeOff, Moon, Power, X } from "lucide-react";
+import { Crosshair, Eye, EyeOff, HeartPulse, Moon, Power, X } from "lucide-react";
 import {
   cancelQueueItem,
+  checkWorkerHealth,
   closeAccountView,
   getWorkerDiag,
+  getWorkerDiags,
   openAccountView,
   pickerSkip,
   pickerStatus,
@@ -26,6 +28,7 @@ import {
   type PickerStatus,
   type QueueItem,
   type SiteDriver,
+  type DispatchDiag,
   type WorkerDiag,
   type Viewport,
   type Worker,
@@ -53,17 +56,20 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
   const [pickerNotice, setPickerNotice] = useState<string | null>(null);
   const [savedSelectors, setSavedSelectors] = useState<CustomSelectors | null>(null);
   const [diag, setDiag] = useState<WorkerDiag | null>(null);
+  const [diagHistory, setDiagHistory] = useState<DispatchDiag[]>([]);
 
   // Last injection diagnostic, refreshed while the drawer is open so a
   // stuck job shows whether the prompt actually reached the provider.
   useEffect(() => {
     let cancelled = false;
-    const load = () =>
+    const load = () => {
       getWorkerDiag(worker.id)
-        .then((d) => {
-          if (!cancelled) setDiag(d);
-        })
+        .then((d) => { if (!cancelled) setDiag(d); })
         .catch(() => {});
+      getWorkerDiags(worker.id)
+        .then((d) => { if (!cancelled) setDiagHistory(d); })
+        .catch(() => {});
+    };
     load();
     const timer = setInterval(load, 3000);
     return () => {
@@ -285,6 +291,16 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
               {workerQueue.length} queued
             </span>
           )}
+          {worker.health_status === "needs_calibration" && (
+            <span className="rounded-full border border-status-amber/50 bg-elevated px-2 py-0.5 text-xs font-semibold text-status-amber">
+              Perlu kalibrasi
+            </span>
+          )}
+          {worker.health_status === "ok" && (
+            <span className="rounded-full border border-border-subtle bg-elevated px-2 py-0.5 text-xs text-status-emerald">
+              Selector sehat
+            </span>
+          )}
         </div>
 
         <dl className="mt-4 space-y-2 text-[13px]">
@@ -356,6 +372,28 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
             {notice}
           </p>
         )}
+
+        <div className="mt-5 rounded-lg border border-border-subtle p-3">
+          <div className="flex items-center gap-2">
+            <HeartPulse size={15} strokeWidth={1.5} />
+            <h3 className="text-[13px] font-semibold">Kesehatan selector</h3>
+          </div>
+          <p className="mt-1.5 text-[13px] leading-relaxed text-text-secondary">
+            {worker.health_status === "needs_calibration"
+              ? "Kotak input tidak ditemukan pada pemeriksaan terakhir — halaman provider mungkin berubah. Kalibrasi ulang selector di bawah."
+              : worker.health_detail
+                ? worker.health_detail
+                : "Belum diperiksa. Pemeriksaan berjalan otomatis saat account view terbuka."}
+            {worker.health_checked_at
+              ? ` Terakhir diperiksa ${new Date(worker.health_checked_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
+              : ""}
+          </p>
+          <button type="button" disabled={busy}
+            onClick={() => run(() => checkWorkerHealth(worker.id), "Pemeriksaan selector dimulai — hasilnya muncul di badge worker.")}
+            className="mt-3 rounded-lg border border-border-subtle px-3 py-1.5 text-[13px] hover:bg-elevated disabled:opacity-50">
+            Periksa selector sekarang
+          </button>
+        </div>
 
         {/* M5 visual element picker (DESIGN.md §3.5) */}
         <div className="mt-5 rounded-lg border border-border-subtle p-3">
@@ -474,6 +512,7 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
                     <p className="text-[13px]">{q.prompt_text}</p>
                     <p className="mt-0.5 font-mono text-[12.5px] text-text-secondary">
                       {q.status}
+                      {(q.attempt_count ?? 0) > 0 ? " · percobaan ulang 1/1" : ""}
                     </p>
                   </div>
                   <button
@@ -493,6 +532,22 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
           </div>
         )}
       </div>
+
+      {diagHistory.length > 0 && (
+        <div className="border-t border-border-subtle px-4 py-3">
+          <h3 className="text-[13px] font-semibold">Riwayat diagnostik dispatch (20 terakhir)</h3>
+          <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto font-mono text-[12px] text-text-secondary">
+            {diagHistory.map((d) => (
+              <li key={d.id} className="truncate" title={d.detail}>
+                {new Date(d.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                {" · input "}{d.input_found ? "found" : "NOT found"}{" · "}{d.submit_action}
+                {" · composer "}{d.composer_cleared ? "cleared" : "holds prompt"}
+                {d.detail ? ` · ${d.detail}` : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {viewOpen && (
         <div
