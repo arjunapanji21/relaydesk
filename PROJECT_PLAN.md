@@ -132,6 +132,47 @@ Tauri v2 Mobile app, QR scanner, group chat + quick-mention chips, worker status
 - Delivery Gate (anti-slop, During): **PASS** — direction only from DESIGN.md; no fake stats/demo accounts/demo replies; every not-yet-working path labelled in the UI (camera scan disabled with reason, "Open the account view first", LAN warning + restart note, offline banner with last-sync time); copy plain and specific; no invented KPI numbers (tunnel bytes reported as unmeasured).
 - Toolchain note (M5): apt dev libs were gone again when the relayclient `cargo check` ran (VM rebuilt between the relaydesk check at ~08:44 and the relayclient check at ~08:48). `apt-get update` (~12 min) + reinstall of the six libs (`libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`, `libgtk-3-dev`, `libgdk-pixbuf-2.0-dev`) fixed it. Apt installs live outside the home directory and may not survive a VM replacement.
 
+### UI prototype + reliability — DONE locally 2026-12-17 (upload pending main agent)
+Arjuna approved applying the iterated UI prototype plus all reliability
+recommendations (paid items pending: macOS notarization/signing).
+- UI: Threads always visible (own scroll, ellipsis preview, unread
+  badges, create/rename/delete, in-thread search); Workers Pool capped
+  45% + collapse with rich cards; no Site drivers in sidebar (Settings
+  only); no rail gear (avatar profile menu Profil/Pengaturan/Keluar);
+  centered 760px timeline, grouped content-sized bubbles, date
+  separators, avatar chips, hover copy, human status labels with raw
+  error code in collapsible detail; multiline auto-grow composer;
+  header readiness pills + search; working Settings (theme
+  Sistem/Terang/Gelap, bridge Loopback/LAN, per-driver stability
+  persisted, shortcuts, version/DB, Keamanan, Data export/import,
+  notifications, honest update/unsigned notes); local profile gate
+  (Register creates local profile, hashed password in app_settings,
+  app lock + auto-lock, Keluar = lock screen — never a cloud account);
+  5-step Onboarding; Profil page.
+- Reliability: migration 005 (dispatch_diagnostics last-20/worker,
+  worker_queue.attempt_count, ai_accounts health_*, threads.last_read_at;
+  user_version 5, 12 tables); selector health probe (input/message
+  selectors, 3-miss debounce or manual check) with "Perlu kalibrasi"
+  badge + Kalibrasi ulang; diagnostic history in drawer; auto-retry
+  1x on reply_timeout only with diag evidence (composer cleared or
+  input not found), attempt marker visible; in-app reply toast +
+  unread badges (no OS notification plugin offline); Playwright
+  fixtures job in build.yml CI; mobile.yml release signing fixed to
+  keystore.properties + Gradle signingConfigs patch
+  (.github/scripts/patch-android-signing.py) with apksigner verify
+  failing CI on unsigned APK (TAURI_ANDROID_* env vars do not exist).
+- Verification (exact): cargo test relay-core 113 passed; Playwright
+  4 passed; npm build relaydesk passed (JS 375.80 kB / CSS 21.01 kB);
+  npm build relayclient passed (JS 252.65 kB); cargo check desktop +
+  client src-tauri passed.
+- Honest gaps: OS notifications, camera QR scan, Keychain/Keystore
+  token store, auto-update, macOS signing/notarization (paid, pending
+  per Arjuna), live BYOK tunnel — plugins/crates unavailable offline
+  or paid; labelled in UI. Export/import uses typed paths (no dialog
+  plugin offline). Existing installs see Register/Onboarding once
+  (no local profile yet); data/workers preserved.
+- Delivery Gate (anti-slop, During): PASS.
+
 ## Toolchain check (2026-12-10, this machine)
 
 - Node v24.22.1, npm 10.9.4, bun — present.
