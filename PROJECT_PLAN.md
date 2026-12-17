@@ -197,3 +197,24 @@ crates/relay-core/     Shared Rust logic (router, queue, tunnel, bridge)
 migrations/            SQLite migrations (001_init.sql from DATABASE.md §3-4)
 docs/                  PRD, DESIGN, DATABASE, FLOWCHART, guides (v1.3.0)
 ```
+
+## 2026-12-18 — Panduan setup tunnel di aplikasi + secret terenkripsi lokal
+
+- Header overlap diperbaiki: tombol expand sidebar (saat sidebar tertutup)
+  menimpa judul view; main kini `pl-14` saat sidebar tertutup (semua view).
+- Tunnel Manager: bagian "Panduan setup tunnel" (Bahasa Indonesia) dengan
+  checklist status live (wireproxy, penyimpanan secret, profil ber-secret,
+  tunnel berjalan, negara exit), tombol Periksa ulang (re-probe PATH tanpa
+  restart), langkah install wireproxy (brew/releases + salin perintah),
+  konfigurasi WireGuard, buat profil, start/verifikasi, routing worker,
+  kill switch, dan troubleshooting.
+- Penyebab "OS keychain unavailable": crate `keyring` tidak ada di cache
+  offline. Fallback jujur: `FileMasterKeyStore` — kunci master acak 32 byte
+  di file 0600 folder data aplikasi (`tunnel-master.key`), secret profil
+  AES-256-GCM ciphertext di SQLite (`secret_state='stored'`), dilabeli
+  "terenkripsi lokal, bukan OS Keychain". Profil lama tanpa secret harus
+  dibuat ulang. Plaintext tidak pernah ditulis ke DB/log.
+- Verifikasi: cargo test relay-core 115 passed (2 tes baru file store),
+  npm build desktop lolos (JS 382,24 kB), cargo check src-tauri bersih.
+  Tunnel live dengan wireproxy + .conf asli belum terverifikasi (perlu Mac
+  Arjuna). Delivery Gate anti-slop: PASS.
