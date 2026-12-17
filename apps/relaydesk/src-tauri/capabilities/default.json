@@ -24,6 +24,7 @@
     "allow-start-tunnel-cmd",
     "allow-stop-tunnel-cmd",
     "allow-tunnel-status-cmd",
+    "allow-recheck-tunnel-environment-cmd",
     "allow-reset-kill-switch-cmd",
     "allow-trip-kill-switch-cmd",
     "allow-list-worker-routing-cmd",
