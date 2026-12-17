@@ -39,7 +39,14 @@
       document.getElementById('send').style.display =
         ta.value.trim() ? '' : 'none';
     });
+    document.getElementById('attach').addEventListener('click', () => {
+      window.__attachClicked = true;
+    });
     document.getElementById('send').addEventListener('click', () => {
+      window.__sendClicked = true;
+    });
+    ta.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
       if (!ta.value.trim()) return;
       ta.value = '';
       document.getElementById('send').style.display = 'none';

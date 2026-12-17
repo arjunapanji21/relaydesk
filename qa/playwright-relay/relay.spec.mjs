@@ -83,10 +83,10 @@ test('muse preset: React-controlled textarea receives prompt, new reply observed
     expect(r.payload.text).not.toContain('Balasan lama');
   }
   expect(rs.some((r) => r.payload.message_count > 1)).toBe(true);
-  // Injection diagnostic: selector click, composer cleared.
+  // Injection diagnostic: Enter send, composer cleared.
   const diag = (await reports(page)).find((r) => r.cmd === 'worker_report_diag');
   expect(diag.payload.input_found).toBe(true);
-  expect(diag.payload.submit_action).toContain('clicked-selector');
+  expect(diag.payload.submit_action).toContain('enter');
   expect(diag.payload.composer_cleared).toBe(true);
 });
 
@@ -133,7 +133,7 @@ test('selector mismatch: heartbeats only, never reply text', async ({ page }) =>
   }
 });
 
-test('muse-calibrated: generalised bubble selector + heuristic send button', async ({ page }) => {
+test('muse-calibrated: generalised bubble selector + Enter-only send', async ({ page }) => {
   const { inject, observer } = dumpScripts('muse-calibrated', 'halooo');
   await page.goto(`file://${path.join(here, 'fixture-muse-bubble.html')}`);
   await stubIpc(page);
@@ -152,10 +152,13 @@ test('muse-calibrated: generalised bubble selector + heuristic send button', asy
   for (const r of rs.filter((x) => x.cmd === 'worker_report_result')) {
     expect(r.payload.text).not.toContain('Balasan lama');
   }
-  // No aria-label on the send button: the heuristic fallback clicked it.
+  // Enter-only sending (round 7): no button is ever clicked — the
+  // heuristic used to click Attach and open Finder on the Mac.
   const diag = rs.find((r) => r.cmd === 'worker_report_diag');
   expect(diag.payload.input_found).toBe(true);
-  expect(diag.payload.submit_action).toContain('clicked-heuristic');
+  expect(diag.payload.submit_action).toContain('enter');
+  expect(await page.evaluate(() => window.__attachClicked)).toBeUndefined();
+  expect(await page.evaluate(() => window.__sendClicked)).toBeUndefined();
   expect(diag.payload.detail).toContain('fill=execCommand');
   expect(diag.payload.composer_cleared).toBe(true);
 });

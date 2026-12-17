@@ -13,8 +13,8 @@
   <textarea id="composer" placeholder="Message…"></textarea>
   <button id="send" aria-label="Send message">Send</button>
   <script>
-    document.getElementById('send').addEventListener('click', () => {
-      document.getElementById('composer').value = '';
+    document.getElementById('composer').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') document.getElementById('composer').value = '';
     });
   </script>
 </body>

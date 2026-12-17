@@ -17,7 +17,9 @@
     const composer = document.getElementById('composer');
     const btn = document.getElementById('send');
     const chat = document.getElementById('chat');
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', () => { window.__sendClicked = true; });
+    composer.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
       const text = composer.innerText.trim();
       if (!text) return;
       composer.innerText = '';

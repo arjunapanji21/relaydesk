@@ -38,7 +38,9 @@
         btn.disabled = !state.trim();
       }
     });
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', () => { window.__sendClicked = true; });
+    ta.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
       if (!state.trim()) return;
       const user = document.createElement('article');
       user.setAttribute('data-message-author', 'user');
