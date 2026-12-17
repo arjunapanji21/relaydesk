@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex};
 
 use relay_core::{
     add_bypass_domain, apply_custom_selectors, bind_smart_proxy, complete_queue_item,
-    create_thread, delete_thread, delete_tunnel_profile, enqueue_dispatch, fail_queue_item,
+    create_thread, delete_thread, delete_tunnel_profile, encrypt_profile_secret,
+    enqueue_dispatch, fail_queue_item,
     get_custom_selectors, get_driver_detail, get_setting, get_tunnel_profile, get_worker,
     insert_dispatch_diag, insert_tunnel_profile, insert_worker, list_bypass_domains,
     list_dispatch_diags, list_messages, list_queue, list_site_drivers, list_threads,
@@ -1095,11 +1096,10 @@ fn list_tunnel_profiles_cmd(state: State<'_, AppState>) -> Result<Vec<TunnelProf
     list_tunnel_profiles(&db).map_err(|e| e.to_string())
 }
 
-/// Create a tunnel profile. The config text is validated for structure
-/// (WireGuard conf or proxy URL) and then discarded — on this machine
-/// there is no OS keychain, so profiles are stored without secrets
-/// (`secret_state = 'missing'`) and `start_tunnel` refuses them until a
-/// secret can be stored. Secrets are never written to the DB or a file.
+/// Create a tunnel profile. The config text is validated, then stored
+/// AES-256-GCM-encrypted (`secret_state = 'stored'`) under the local
+/// master key (0600 file in app data dir; not OS Keychain — the UI
+/// labels it). Plaintext is never written to the DB, a file, or logs.
 #[tauri::command]
 fn create_tunnel_profile_cmd(
     state: State<'_, AppState>,
@@ -1110,9 +1110,8 @@ fn create_tunnel_profile_cmd(
     expected_country: String,
     is_default_us: bool,
 ) -> Result<TunnelProfile, String> {
-    // Validate the secret's *structure* (WireGuard conf or proxy URL),
-    // then discard the text: on this machine there is no OS keychain,
-    // so the secret itself is never stored.
+    // Validate the secret's *structure* (WireGuard conf or proxy URL)
+    // before encrypting it for storage.
     match protocol.as_str() {
         "wireguard" => {
             parse_wireguard_conf(&config_text).map_err(|e| e.to_string())?;
@@ -1129,6 +1128,9 @@ fn create_tunnel_profile_cmd(
         Some(i64::from(local_socks_port)),
     )
     .map_err(|e| e.to_string())?;
+    let (ciphertext, nonce) =
+        encrypt_profile_secret(&state.tunnel.secret_store, &config_text)
+            .map_err(|e| e.to_string())?;
     let db = lock_db(&state)?;
     let id = new_id("tp");
     insert_tunnel_profile(
@@ -1136,9 +1138,9 @@ fn create_tunnel_profile_cmd(
         &id,
         name.trim(),
         &protocol,
-        &[],
-        &[],
-        "missing",
+        &ciphertext,
+        &nonce,
+        "stored",
         Some(i64::from(local_socks_port)),
         expected_country.trim(),
         is_default_us,
@@ -1197,6 +1199,16 @@ fn stop_tunnel_cmd(state: State<'_, AppState>) -> Result<(), String> {
 /// trips here (fail-closed).
 #[tauri::command]
 fn tunnel_status_cmd(state: State<'_, AppState>) -> Result<TunnelStatusView, String> {
+    let db = lock_db(&state)?;
+    state.tunnel.status(&db)
+}
+
+/// Re-probe wireproxy on PATH after installation, then return status.
+#[tauri::command]
+fn recheck_tunnel_environment_cmd(
+    state: State<'_, AppState>,
+) -> Result<TunnelStatusView, String> {
+    state.tunnel.recheck_environment();
     let db = lock_db(&state)?;
     state.tunnel.status(&db)
 }
@@ -2214,7 +2226,13 @@ pub fn run() {
                 browser_webviews: BrowserWebviews::new(HashMap::new()),
                 trackers: Mutex::new(HashMap::new()),
                 app_handle: Mutex::new(Some(app.handle().clone())),
-                tunnel: TunnelRuntime::new(smart_state, smart_port),
+                tunnel: TunnelRuntime::new(
+                    smart_state,
+                    smart_port,
+                    path.parent()
+                        .map(|d| d.join("tunnel-master.key"))
+                        .unwrap_or_else(|| std::path::PathBuf::from("tunnel-master.key")),
+                ),
                 bridge: bridge_runtime,
                 picker: Mutex::new(HashMap::new()),
                 diag: Mutex::new(HashMap::new()),
@@ -2252,6 +2270,7 @@ pub fn run() {
             start_tunnel_cmd,
             stop_tunnel_cmd,
             tunnel_status_cmd,
+            recheck_tunnel_environment_cmd,
             reset_kill_switch_cmd,
             trip_kill_switch_cmd,
             list_worker_routing_cmd,

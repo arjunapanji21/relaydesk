@@ -9,10 +9,12 @@
 //! * No `wireproxy` binary on this machine → `start_tunnel` refuses
 //!   with "wireproxy is not installed" and the DB profile stays
 //!   `disconnected`. It never pretends a tunnel is up.
-//! * No OS keychain on this machine → profiles are stored without
-//!   secrets (`secret_state = 'missing'`) and `start_tunnel` refuses
-//!   with that reason. Secrets are never written to a plain file or
-//!   logged; the decrypted config only ever exists in an ephemeral
+//! * No OS keychain crate is available offline, so profile secrets are
+//!   AES-256-GCM ciphertext in SQLite under a master key in a `0600`
+//!   file in the app data dir (`FileMasterKeyStore`), labelled in the
+//!   UI as local encrypted storage, not Keychain. Secrets are never
+//!   written plaintext or logged; the decrypted config only ever
+//!   exists in an ephemeral
 //!   `0600` file that is deleted right after the sidecar binds.
 //! * The exit-country probe has no TLS stack in this build, so an
 //!   unobserved country is `Unknown` and the geo guard blocks
@@ -26,7 +28,7 @@ use relay_core::{
     get_tunnel_profile_secret, list_bypass_domains, list_worker_routing, probe_exit_country,
     probe_socks5, resolve_wireproxy_binary, set_tunnel_verified, spawn_wireproxy,
     update_tunnel_status, wait_for_socks5, GeoVerdict, KillSwitch, SmartProxyState,
-    TunnelProfile, UnavailableKeychain, WireproxyBinary, SIDECAR_START_TIMEOUT,
+    FileMasterKeyStore, TunnelProfile, WireproxyBinary, SIDECAR_START_TIMEOUT,
 };
 use relay_core::now_ms;
 use rusqlite::Connection;
@@ -50,8 +52,10 @@ pub struct TunnelSession {
 pub struct TunnelStatusView {
     /// "installed" | "not_installed"
     pub wireproxy: String,
-    /// Whether an OS keychain is available for the master key.
+    /// Whether a real OS keychain is available (false in this build).
     pub keychain_available: bool,
+    /// "local_encrypted_file" — secret storage actually in use.
+    pub secret_store: String,
     /// "disarmed" | "armed" | "triggered"
     pub kill_switch: String,
     pub kill_reason: Option<String>,
@@ -81,10 +85,10 @@ pub struct TunnelRuntime {
     pub session: Mutex<Option<TunnelSession>>,
     /// The spawned `wireproxy` child, if any.
     pub sidecar: Mutex<Option<Child>>,
-    /// Result of the startup binary resolution.
-    pub wireproxy: WireproxyBinary,
-    /// `false` on this machine: no keychain daemon is available.
-    pub keychain_available: bool,
+    /// Binary resolution; re-probed by `recheck_environment`.
+    pub wireproxy: Mutex<WireproxyBinary>,
+    /// Master-key store for profile secrets (local encrypted file).
+    pub secret_store: FileMasterKeyStore,
     /// Shared state for the Smart Auto-Bypass proxy (bypass rules +
     /// the active tunnel's SOCKS5 address).
     pub smart_state: Arc<Mutex<SmartProxyState>>,
@@ -93,15 +97,29 @@ pub struct TunnelRuntime {
 }
 
 impl TunnelRuntime {
-    pub fn new(smart_state: Arc<Mutex<SmartProxyState>>, smart_port: Option<u16>) -> Self {
+    pub fn new(
+        smart_state: Arc<Mutex<SmartProxyState>>,
+        smart_port: Option<u16>,
+        master_key_path: std::path::PathBuf,
+    ) -> Self {
         Self {
             kill_switch: Mutex::new(KillSwitch::Disarmed),
             session: Mutex::new(None),
             sidecar: Mutex::new(None),
-            wireproxy: resolve_wireproxy_binary(None),
-            keychain_available: false,
+            wireproxy: Mutex::new(resolve_wireproxy_binary(None)),
+            secret_store: FileMasterKeyStore::new(master_key_path),
             smart_state,
             smart_port,
+        }
+    }
+
+    /// Re-probe wireproxy on PATH (after the user installs it) without
+    /// restarting the app. Note: a GUI app inherits PATH at launch, so
+    /// a binary installed into a directory not on that PATH still needs
+    /// an app restart — the guide in the UI says so.
+    pub fn recheck_environment(&self) {
+        if let Ok(mut w) = self.wireproxy.lock() {
+            *w = resolve_wireproxy_binary(None);
         }
     }
 
@@ -170,7 +188,8 @@ impl TunnelRuntime {
                 ));
             }
         }
-        let binary = match &self.wireproxy {
+        self.recheck_environment();
+        let binary = match &*self.wireproxy.lock().map_err(|e| e.to_string())? {
             WireproxyBinary::Found(path) => path.clone(),
             WireproxyBinary::NotInstalled => {
                 let _ = update_tunnel_status(conn, profile_id, "error");
@@ -183,8 +202,8 @@ impl TunnelRuntime {
         if profile.secret_state == "missing" {
             let _ = update_tunnel_status(conn, profile_id, "error");
             return Err(
-                "This profile has no stored secret (no OS keychain is available on this machine) — \
-                 add the WireGuard config secret first"
+                "This profile has no stored secret — buat ulang profil dan tempel \
+                 konfigurasi WireGuard agar secret-nya tersimpan terenkripsi"
                     .to_string(),
             );
         }
@@ -213,7 +232,7 @@ impl TunnelRuntime {
             .as_slice()
             .try_into()
             .map_err(|_| "Stored tunnel secret has a bad nonce — re-add the secret first".to_string())?;
-        let config_bytes = decrypt_profile_secret(&UnavailableKeychain, &blob, &nonce_arr)
+        let config_bytes = decrypt_profile_secret(&self.secret_store, &blob, &nonce_arr)
             .map_err(|e| e.to_string())?;
         let config_text = String::from_utf8(config_bytes)
             .map_err(|_| "Stored tunnel secret is not valid text — re-add the secret first".to_string())?;
@@ -433,11 +452,12 @@ impl TunnelRuntime {
         }
         let ks = self.lock_kill_switch()?;
         Ok(TunnelStatusView {
-            wireproxy: match &self.wireproxy {
+            wireproxy: match &*self.wireproxy.lock().map_err(|e| e.to_string())? {
                 WireproxyBinary::Found(_) => "installed".to_string(),
                 WireproxyBinary::NotInstalled => "not_installed".to_string(),
             },
-            keychain_available: self.keychain_available,
+            keychain_available: false,
+            secret_store: "local_encrypted_file".to_string(),
             kill_switch: ks.state_name().to_string(),
             kill_reason: ks.reason().map(str::to_string),
             session: {
