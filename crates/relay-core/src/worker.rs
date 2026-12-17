@@ -434,10 +434,12 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
   var accountId = {account_json};
   var queueId = {queue_json};
   function snapshot() {{
-    var nodes = document.querySelectorAll(messageSelector);
+    var nodes = Array.prototype.slice.call(
+      document.querySelectorAll(messageSelector));
     var last = nodes.length ? nodes[nodes.length - 1] : null;
     return {{
       count: nodes.length,
+      nodes: nodes,
       last: last,
       text: last ? (last.innerText || "") : ""
     }};
@@ -451,21 +453,35 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
       ? !!document.querySelector(generatingSelector)
       : false;
     var now = snapshot();
-    var isNew = now.count > baseline.count ||
-      (now.text.trim() !== "" && now.text !== baseline.text) ||
-      (now.last && now.last.querySelector("img") &&
-        now.count === baseline.count && now.text === baseline.text &&
-        baseline.text.trim() === "");
+    // Collect EVERY bubble that appeared since the prompt was sent
+    // (2026-12-17): providers often reply in more than one bubble —
+    // text, then an image, then more text — and reading only the
+    // last bubble drops the earlier parts. When no new node exists
+    // but the last bubble's text changed (streaming into an
+    // existing node), that bubble is the reply.
+    var fresh = now.nodes.slice(baseline.count);
+    if (fresh.length === 0 && now.last &&
+        now.text.trim() !== "" && now.text !== baseline.text) {{
+      fresh = [now.last];
+    }}
+    var texts = [];
     var hrefs = [];
     var images = [];
-    if (isNew && now.last) {{
-      now.last.querySelectorAll("a[href]").forEach(function (a) {{
-        if (a.href) hrefs.push(a.href);
+    fresh.forEach(function (node) {{
+      // Never relay the user's own prompt back as the reply: some
+      // drivers' message selector also matches user nodes.
+      var author = node.getAttribute("data-message-author") ||
+        node.getAttribute("data-message-author-role") || "";
+      if (author === "user") return;
+      var t = (node.innerText || "").trim();
+      if (t) texts.push(t);
+      node.querySelectorAll("a[href]").forEach(function (a) {{
+        if (a.href && hrefs.indexOf(a.href) === -1) hrefs.push(a.href);
       }});
       // Relay AI-generated pictures too, not just the caption
       // (2026-12-17: image reply arrived as text only). Skip tiny
       // icons/avatars; cap count and data-URL size.
-      now.last.querySelectorAll("img").forEach(function (img) {{
+      node.querySelectorAll("img").forEach(function (img) {{
         var src = img.currentSrc || img.src || "";
         if (!src || images.length >= 8) return;
         if (src.indexOf("http") !== 0 && src.indexOf("data:image") !== 0) return;
@@ -473,14 +489,15 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
         if (img.naturalWidth && img.naturalWidth < 64) return;
         if (images.indexOf(src) === -1) images.push(src);
       }});
-    }}
+    }});
+    var replyText = texts.join("\n\n");
     if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
       window.__TAURI_INTERNALS__.invoke("worker_report_result", {{
         payload: {{
           account_id: accountId,
           queue_id: queueId,
           generating: generating,
-          text: isNew ? now.text : "",
+          text: replyText,
           hrefs: hrefs,
           images: images,
           message_count: now.count
