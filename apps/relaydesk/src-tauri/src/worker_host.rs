@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use relay_core::{init_script_direct, init_script_tunnel, inject_script, login_state_script, observer_script, partition_dir, picker_overlay_script, picker_remove_script, PickerStep, SiteDriverDetail};
+use relay_core::{init_script_direct, init_script_tunnel, inject_script, login_state_script, login_state_script_manual, observer_script, partition_dir, picker_overlay_script, picker_remove_script, PickerStep, SiteDriverDetail};
 use tauri::webview::{Webview, WebviewBuilder};
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Position, Rect, Size, WebviewUrl};
 
@@ -161,6 +161,17 @@ pub fn probe_login_state(
         return false;
     };
     webview.eval(login_state_script(driver, account_id)).is_ok()
+}
+
+/// Manual selector health check: same probe, immediate verdict.
+pub fn probe_health_manual(
+    webviews: &WorkerWebviews,
+    account_id: &str,
+    driver: &SiteDriverDetail,
+) -> bool {
+    let Ok(map) = webviews.lock() else { return false; };
+    let Some(webview) = map.get(account_id) else { return false; };
+    webview.eval(login_state_script_manual(driver, account_id, true)).is_ok()
 }
 
 /// Hide the account view without destroying the webview. The worker

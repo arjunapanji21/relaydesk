@@ -29,17 +29,20 @@ use std::sync::{Arc, Mutex};
 
 use relay_core::{
     add_bypass_domain, apply_custom_selectors, bind_smart_proxy, complete_queue_item,
-    delete_tunnel_profile,
-    enqueue_dispatch, fail_queue_item, get_custom_selectors, get_driver_detail,
-    get_tunnel_profile, get_worker, insert_tunnel_profile, insert_worker, list_bypass_domains,
-    list_messages, list_queue, list_site_drivers, list_threads, list_tunnel_profiles,
-    list_worker_infos, list_worker_routing, list_workers, merge_extracted_urls, new_id, now_ms,
-    parse_mention, parse_proxy_url, parse_wireguard_conf, remove_bypass_domain,
-    reset_tunnel_profiles, resolve_targets, save_custom_selectors, serve_smart_proxy,
-    set_default_tunnel_profile, set_worker_routing, tab_proxy_url, update_worker_status,
-    validate_profile, BrowserTab, BypassDomain, CompletionTracker, CustomSelectors,
-    ElementInfo, Message, Observation, PickerSession, PickerStep, QueueItem, SiteDriver,
-    SiteDriverDetail, SmartProxyState, Thread, TunnelProfile, Worker, WorkerRouting,
+    create_thread, delete_thread, delete_tunnel_profile, enqueue_dispatch, fail_queue_item,
+    get_custom_selectors, get_driver_detail, get_setting, get_tunnel_profile, get_worker,
+    insert_dispatch_diag, insert_tunnel_profile, insert_worker, list_bypass_domains,
+    list_dispatch_diags, list_messages, list_queue, list_site_drivers, list_threads,
+    list_tunnel_profiles, list_worker_infos, list_worker_routing, list_workers,
+    mark_thread_read, merge_extracted_urls, new_id, now_ms, parse_mention, parse_proxy_url,
+    parse_wireguard_conf, remove_bypass_domain, rename_thread, requeue_for_retry,
+    reset_tunnel_profiles, resolve_targets, save_custom_selectors, search_messages,
+    serve_smart_proxy, set_default_tunnel_profile, set_setting, set_worker_health,
+    set_worker_routing, sha256_hex, tab_proxy_url, update_driver_stability,
+    update_worker_status, validate_profile, BrowserTab, BypassDomain, CompletionTracker,
+    CustomSelectors, DispatchDiag, ElementInfo, Message, Observation, PickerSession,
+    PickerStep, QueueItem, SiteDriver, SiteDriverDetail, SmartProxyState, Thread,
+    TunnelProfile, Worker, WorkerRouting,
 };
 use relay_core::{
     apply_migrations, crash_recovery, create_browser_tab, delete_browser_tab,
@@ -92,6 +95,10 @@ struct AppState {
     /// Shown in the account drawer so a stuck `running` job explains
     /// itself instead of leaving the user guessing.
     diag: Mutex<HashMap<String, WorkerDiag>>,
+    /// Consecutive selector-health probe misses per account; three
+    /// misses (about 6s of polling) flip the badge to needs_calibration
+    /// so a still-loading page never flaps the badge.
+    health_misses: Mutex<HashMap<String, u32>>,
 }
 
 /// Injection diagnostic for one worker (see `worker_report_diag`).
@@ -205,7 +212,7 @@ fn app_health(state: State<'_, AppState>) -> Result<Health, String> {
         )
         .map_err(|e| e.to_string())?;
     Ok(Health {
-        ok: tables == 11,
+        ok: tables >= 12,
         version: env!("CARGO_PKG_VERSION").to_string(),
         db_path: state.db_path.clone(),
         queue_reset: state.queue_reset,
@@ -735,6 +742,12 @@ struct LoginStatePayload {
     account_id: String,
     signed_in: bool,
     login_form: bool,
+    #[serde(default)]
+    input_found: bool,
+    #[serde(default)]
+    message_count: usize,
+    #[serde(default)]
+    manual: bool,
 }
 
 /// Login-state observation from a worker webview's probe script.
@@ -777,6 +790,31 @@ fn worker_report_login_state(
     };
     if next_status.is_some() {
         broadcast_worker_status(&app, &payload.account_id);
+    }
+    // Selector health (2026-12-17): input present = ok; login form =
+    // login; input missing without a login form for 3 consecutive
+    // probes (or one manual check) = needs_calibration.
+    {
+        let db = lock_db(&state)?;
+        if payload.login_form {
+            let _ = set_worker_health(&db, &payload.account_id, "login", "Formulir masuk terdeteksi");
+            if let Ok(mut m) = state.health_misses.lock() { m.insert(payload.account_id.clone(), 0); }
+        } else if payload.input_found {
+            let detail = format!("Input ditemukan, {} bubble balasan terbaca", payload.message_count);
+            let _ = set_worker_health(&db, &payload.account_id, "ok", &detail);
+            if let Ok(mut m) = state.health_misses.lock() { m.insert(payload.account_id.clone(), 0); }
+        } else {
+            let misses = {
+                let mut m = state.health_misses.lock().map_err(|e| e.to_string())?;
+                let v = m.entry(payload.account_id.clone()).or_insert(0);
+                *v += 1;
+                *v
+            };
+            if payload.manual || misses >= 3 {
+                let _ = set_worker_health(&db, &payload.account_id, "needs_calibration",
+                    "Kotak input tidak ditemukan — selector mungkin berubah, kalibrasi ulang");
+            }
+        }
     }
     if payload.signed_in && !payload.login_form {
         // Signed-in page observed: release queued jobs. This also
@@ -833,21 +871,28 @@ fn worker_report_diag(
         payload.composer_cleared,
         payload.detail
     );
-    state
-        .diag
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(
-            payload.account_id.clone(),
-            WorkerDiag {
-                queue_id: payload.queue_id,
-                input_found: payload.input_found,
-                submit_action: payload.submit_action,
-                composer_cleared: payload.composer_cleared,
-                detail: payload.detail,
-                at_ms: now_ms(),
-            },
-        );
+    let diag = WorkerDiag {
+        queue_id: payload.queue_id.clone(),
+        input_found: payload.input_found,
+        submit_action: payload.submit_action.clone(),
+        composer_cleared: payload.composer_cleared,
+        detail: payload.detail.clone(),
+        at_ms: now_ms(),
+    };
+    {
+        let db = lock_db(&state)?;
+        let _ = insert_dispatch_diag(&db, &DispatchDiag {
+            id: new_id("diag"),
+            account_id: payload.account_id.clone(),
+            queue_id: payload.queue_id,
+            input_found: payload.input_found,
+            submit_action: payload.submit_action,
+            composer_cleared: payload.composer_cleared,
+            detail: payload.detail,
+            created_at: diag.at_ms,
+        });
+    }
+    state.diag.lock().map_err(|e| e.to_string())?.insert(payload.account_id, diag);
     Ok(())
 }
 
@@ -978,9 +1023,26 @@ fn worker_report_result(
             "RelayDesk reply timeout for {} (queue {}, {} message nodes seen)",
             payload.account_id, payload.queue_id, payload.message_count
         );
-        {
+        // Auto-retry once (2026-12-17), only with evidence about the
+        // first attempt: composer cleared (prompt reached provider,
+        // reply never arrived) or input not found (prompt never
+        // entered). Without diag evidence we fail honestly instead of
+        // risking a silent duplicate send. Attempt marker is visible.
+        let diag_evidence = state.diag.lock().ok()
+            .and_then(|m| m.get(&payload.account_id).cloned())
+            .filter(|d| d.queue_id == payload.queue_id);
+        let retryable = diag_evidence.as_ref()
+            .map(|d| d.composer_cleared || !d.input_found)
+            .unwrap_or(false);
+        let retried = if retryable {
+            let db = lock_db(&state)?;
+            requeue_for_retry(&db, &payload.queue_id).unwrap_or(false)
+        } else { false };
+        if !retried {
             let db = lock_db(&state)?;
             let _ = fail_queue_item(&db, &payload.queue_id, "reply_timeout");
+        } else {
+            eprintln!("RelayDesk auto-retry 1/1 for {} (queue {})", payload.account_id, payload.queue_id);
         }
         broadcast_worker_status(&app, &payload.account_id);
         state
@@ -1830,6 +1892,264 @@ fn get_custom_selectors_cmd(
     get_custom_selectors(&db, &account_id).map_err(|e| e.to_string())
 }
 
+
+// ---------------------------------------------------------------------------
+// 2026-12-17 — prototype UI + reliability: thread management, driver
+// stability, diagnostic history, selector health, local profile gate,
+// app settings, database export/import. Local-first only: the profile
+// is a gate on this device, never a cloud account.
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn create_thread_cmd(state: State<'_, AppState>, title: String) -> Result<Thread, String> {
+    let title = title.trim().to_string();
+    if title.is_empty() || title.len() > 80 {
+        return Err("Judul thread harus 1–80 karakter".to_string());
+    }
+    let db = lock_db(&state)?;
+    create_thread(&db, &new_id("thread"), &title).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn rename_thread_cmd(state: State<'_, AppState>, thread_id: String, title: String) -> Result<(), String> {
+    let title = title.trim().to_string();
+    if title.is_empty() || title.len() > 80 {
+        return Err("Judul thread harus 1–80 karakter".to_string());
+    }
+    let db = lock_db(&state)?;
+    if rename_thread(&db, &thread_id, &title).map_err(|e| e.to_string())? == 0 {
+        return Err("Thread tidak ditemukan".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_thread_cmd(state: State<'_, AppState>, thread_id: String) -> Result<bool, String> {
+    let db = lock_db(&state)?;
+    delete_thread(&db, &thread_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mark_thread_read_cmd(state: State<'_, AppState>, thread_id: String) -> Result<(), String> {
+    let db = lock_db(&state)?;
+    mark_thread_read(&db, &thread_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn search_messages_cmd(state: State<'_, AppState>, thread_id: String, query: String) -> Result<Vec<Message>, String> {
+    let db = lock_db(&state)?;
+    search_messages(&db, &thread_id, query.trim()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_driver_stability_cmd(state: State<'_, AppState>, driver_id: String, stability_ms: i64) -> Result<(), String> {
+    if !(500..=15000).contains(&stability_ms) {
+        return Err("Stabilitas harus 500–15000 ms".to_string());
+    }
+    let db = lock_db(&state)?;
+    if update_driver_stability(&db, &driver_id, stability_ms).map_err(|e| e.to_string())? == 0 {
+        return Err("Driver tidak ditemukan".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_worker_diags_cmd(state: State<'_, AppState>, account_id: String) -> Result<Vec<DispatchDiag>, String> {
+    let db = lock_db(&state)?;
+    list_dispatch_diags(&db, &account_id).map_err(|e| e.to_string())
+}
+
+/// Manual selector health check. Needs a live account view; spawns a
+/// hidden one when possible and reports honestly when it cannot probe.
+#[tauri::command]
+fn check_worker_health_cmd(state: State<'_, AppState>, account_id: String) -> Result<String, String> {
+    let driver = {
+        let db = lock_db(&state)?;
+        let worker = get_worker(&db, &account_id).map_err(|e| e.to_string())?
+            .ok_or("Worker tidak ditemukan")?;
+        effective_driver(&db, &worker).ok_or("Driver worker tidak ditemukan")?
+    };
+    match ensure_worker_webview(&state, &account_id) {
+        WebviewReady::Existed => {
+            if worker_host::probe_health_manual(&state.webviews, &account_id, &driver) {
+                Ok("probing".to_string())
+            } else {
+                Err("Account view tidak bisa diakses untuk pemeriksaan".to_string())
+            }
+        }
+        WebviewReady::Spawned => Ok("spawning".to_string()),
+        WebviewReady::Unavailable => Err("Account view belum bisa dibuka — buka drawer worker lalu coba lagi".to_string()),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ProfileView {
+    has_profile: bool,
+    name: String,
+    email: String,
+    app_lock_enabled: bool,
+    auto_lock_minutes: i64,
+    notifications_enabled: bool,
+    onboarding_done: bool,
+}
+
+fn setting_bool(db: &Connection, key: &str, default: bool) -> bool {
+    get_setting(db, key).ok().flatten()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(default)
+}
+
+fn profile_view(db: &Connection) -> ProfileView {
+    let name = get_setting(db, "profile_name").ok().flatten().unwrap_or_default();
+    ProfileView {
+        has_profile: !name.is_empty(),
+        email: get_setting(db, "profile_email").ok().flatten().unwrap_or_default(),
+        name,
+        app_lock_enabled: setting_bool(db, "app_lock_enabled", false),
+        auto_lock_minutes: get_setting(db, "auto_lock_minutes").ok().flatten()
+            .and_then(|v| v.parse().ok()).unwrap_or(0),
+        notifications_enabled: setting_bool(db, "notifications_enabled", true),
+        onboarding_done: setting_bool(db, "onboarding_done", false),
+    }
+}
+
+#[tauri::command]
+fn get_profile_cmd(state: State<'_, AppState>) -> Result<ProfileView, String> {
+    let db = lock_db(&state)?;
+    Ok(profile_view(&db))
+}
+
+/// Salted, iterated SHA-256 for the local gate password. This is a
+/// device lock, not a credential store for provider accounts.
+fn hash_local_password(salt: &str, password: &str) -> String {
+    let mut value = format!("{salt}:{password}");
+    for _ in 0..10_000 {
+        value = sha256_hex(value.as_bytes());
+    }
+    value
+}
+
+fn store_local_password(db: &Connection, password: &str) -> Result<(), String> {
+    if password.len() < 8 {
+        return Err("Kata sandi minimal 8 karakter".to_string());
+    }
+    let salt = new_id("salt");
+    set_setting(db, "profile_password_salt", &salt).map_err(|e| e.to_string())?;
+    set_setting(db, "profile_password_hash", &hash_local_password(&salt, password))
+        .map_err(|e| e.to_string())
+}
+
+fn verify_local_password(db: &Connection, password: &str) -> bool {
+    let (Some(salt), Some(hash)) = (
+        get_setting(db, "profile_password_salt").ok().flatten(),
+        get_setting(db, "profile_password_hash").ok().flatten(),
+    ) else { return false };
+    hash_local_password(&salt, password) == hash
+}
+
+#[tauri::command]
+fn create_profile_cmd(state: State<'_, AppState>, name: String, email: String, password: String) -> Result<ProfileView, String> {
+    let name = name.trim().to_string();
+    let email = email.trim().to_string();
+    if name.is_empty() || name.len() > 64 {
+        return Err("Nama harus 1–64 karakter".to_string());
+    }
+    if !email.contains('@') || email.len() > 120 {
+        return Err("Email tidak valid".to_string());
+    }
+    let db = lock_db(&state)?;
+    set_setting(&db, "profile_name", &name).map_err(|e| e.to_string())?;
+    set_setting(&db, "profile_email", &email).map_err(|e| e.to_string())?;
+    store_local_password(&db, &password)?;
+    Ok(profile_view(&db))
+}
+
+#[tauri::command]
+fn update_profile_cmd(state: State<'_, AppState>, name: String, email: String) -> Result<ProfileView, String> {
+    let name = name.trim().to_string();
+    let email = email.trim().to_string();
+    if name.is_empty() || name.len() > 64 { return Err("Nama harus 1–64 karakter".to_string()); }
+    if !email.contains('@') || email.len() > 120 { return Err("Email tidak valid".to_string()); }
+    let db = lock_db(&state)?;
+    set_setting(&db, "profile_name", &name).map_err(|e| e.to_string())?;
+    set_setting(&db, "profile_email", &email).map_err(|e| e.to_string())?;
+    Ok(profile_view(&db))
+}
+
+#[tauri::command]
+fn verify_local_password_cmd(state: State<'_, AppState>, password: String) -> Result<bool, String> {
+    let db = lock_db(&state)?;
+    Ok(verify_local_password(&db, &password))
+}
+
+#[tauri::command]
+fn change_local_password_cmd(state: State<'_, AppState>, current: String, new_password: String) -> Result<(), String> {
+    let db = lock_db(&state)?;
+    if !verify_local_password(&db, &current) {
+        return Err("Kata sandi saat ini salah".to_string());
+    }
+    store_local_password(&db, &new_password)
+}
+
+#[tauri::command]
+fn set_app_setting_cmd(state: State<'_, AppState>, key: String, value: String) -> Result<ProfileView, String> {
+    const ALLOWED: [&str; 5] = ["app_lock_enabled", "auto_lock_minutes", "notifications_enabled", "onboarding_done", "theme"];
+    if !ALLOWED.contains(&key.as_str()) {
+        return Err(format!("Pengaturan tidak dikenal: {key}"));
+    }
+    let db = lock_db(&state)?;
+    set_setting(&db, &key, &value).map_err(|e| e.to_string())?;
+    Ok(profile_view(&db))
+}
+
+/// Export a consistent SQLite snapshot (VACUUM INTO) to a user-chosen
+/// path. No dialog plugin offline, so the UI collects the path.
+#[tauri::command]
+fn export_database_cmd(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let path = path.trim().to_string();
+    if path.is_empty() { return Err("Path tujuan kosong".to_string()); }
+    if std::path::Path::new(&path).exists() {
+        return Err("File tujuan sudah ada — pilih nama lain agar tidak tertimpa".to_string());
+    }
+    let db = lock_db(&state)?;
+    db.execute("VACUUM INTO ?1", rusqlite::params![path]).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Import a database file: validates it, backs up the current DB next
+/// to itself first, then replaces it and reopens. Bridge/tunnel state
+/// from the old DB may be stale until restart — the UI says so.
+#[tauri::command]
+fn import_database_cmd(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let path = path.trim().to_string();
+    let src = std::path::Path::new(&path);
+    if !src.exists() { return Err("File database tidak ditemukan".to_string()); }
+    {
+        let probe = Connection::open(src).map_err(|e| e.to_string())?;
+        let tables: i64 = probe.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('threads','messages','ai_accounts','app_settings')",
+            [], |r| r.get(0)).map_err(|_| "File bukan database RelayDesk yang valid".to_string())?;
+        if tables < 4 { return Err("File bukan database RelayDesk yang valid".to_string()); }
+    }
+    let backup_path = format!("{}.backup-{}", state.db_path, now_ms());
+    {
+        let db = lock_db(&state)?;
+        db.execute("VACUUM INTO ?1", rusqlite::params![backup_path]).map_err(|e| e.to_string())?;
+    }
+    // Swap the live connection out, replace the file, reopen.
+    let mut guard = state.db.lock().map_err(|e| e.to_string())?;
+    *guard = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", state.db_path, suffix));
+    }
+    std::fs::copy(src, &state.db_path).map_err(|e| e.to_string())?;
+    let conn = relay_core::open_db(std::path::Path::new(&state.db_path)).map_err(|e| e.to_string())?;
+    relay_core::apply_migrations(&conn).map_err(|e| e.to_string())?;
+    let _ = relay_core::crash_recovery(&conn);
+    *guard = conn;
+    Ok(backup_path)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1898,6 +2218,7 @@ pub fn run() {
                 bridge: bridge_runtime,
                 picker: Mutex::new(HashMap::new()),
                 diag: Mutex::new(HashMap::new()),
+                health_misses: Mutex::new(HashMap::new()),
             });
             // M4: drain inbound `chat.send` frames from paired devices.
             if let Some(rx) = bridge_inbound_rx {
@@ -1961,7 +2282,23 @@ pub fn run() {
             stop_picker_cmd,
             picker_element_picked,
             save_picker_selectors_cmd,
-            get_custom_selectors_cmd
+            get_custom_selectors_cmd,
+            create_thread_cmd,
+            rename_thread_cmd,
+            delete_thread_cmd,
+            mark_thread_read_cmd,
+            search_messages_cmd,
+            update_driver_stability_cmd,
+            get_worker_diags_cmd,
+            check_worker_health_cmd,
+            get_profile_cmd,
+            create_profile_cmd,
+            update_profile_cmd,
+            verify_local_password_cmd,
+            change_local_password_cmd,
+            set_app_setting_cmd,
+            export_database_cmd,
+            import_database_cmd
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
