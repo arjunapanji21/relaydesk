@@ -375,6 +375,8 @@ pub enum BridgeMessage {
         text: String,
         #[serde(rename = "extractedUrls")]
         extracted_urls: Vec<ExtractedUrl>,
+        #[serde(default)]
+        images: Vec<String>,
         #[serde(rename = "createdAt")]
         created_at: i64,
     },
@@ -434,13 +436,15 @@ pub fn build_snapshot(conn: &Connection) -> SqlResult<BridgeMessage> {
     let workers = crate::db::list_worker_infos(conn)?;
     let mut stmt = conn.prepare(
         "SELECT id, thread_id, direction, sender_alias, target_directive, \
-         content_text, extracted_urls_json, status, error_reason, created_at, completed_at \
-         FROM messages ORDER BY created_at DESC, id DESC LIMIT 200",
+         content_text, extracted_urls_json, status, error_reason, created_at, completed_at, \
+         images_json FROM messages ORDER BY created_at DESC, id DESC LIMIT 200",
     )?;
     let rows = stmt.query_map([], |row| {
         let urls_json: String = row.get(6)?;
         let extracted_urls: Vec<ExtractedUrl> =
             serde_json::from_str(&urls_json).unwrap_or_default();
+        let images_json: String = row.get(11)?;
+        let images: Vec<String> = serde_json::from_str(&images_json).unwrap_or_default();
         Ok(Message {
             id: row.get(0)?,
             thread_id: row.get(1)?,
@@ -449,6 +453,7 @@ pub fn build_snapshot(conn: &Connection) -> SqlResult<BridgeMessage> {
             target_directive: row.get(4)?,
             content_text: row.get(5)?,
             extracted_urls,
+            images,
             status: row.get(7)?,
             error_reason: row.get(8)?,
             created_at: row.get(9)?,

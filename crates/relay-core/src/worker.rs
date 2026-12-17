@@ -452,11 +452,26 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
       : false;
     var now = snapshot();
     var isNew = now.count > baseline.count ||
-      (now.text.trim() !== "" && now.text !== baseline.text);
+      (now.text.trim() !== "" && now.text !== baseline.text) ||
+      (now.last && now.last.querySelector("img") &&
+        now.count === baseline.count && now.text === baseline.text &&
+        baseline.text.trim() === "");
     var hrefs = [];
+    var images = [];
     if (isNew && now.last) {{
       now.last.querySelectorAll("a[href]").forEach(function (a) {{
         if (a.href) hrefs.push(a.href);
+      }});
+      // Relay AI-generated pictures too, not just the caption
+      // (2026-12-17: image reply arrived as text only). Skip tiny
+      // icons/avatars; cap count and data-URL size.
+      now.last.querySelectorAll("img").forEach(function (img) {{
+        var src = img.currentSrc || img.src || "";
+        if (!src || images.length >= 8) return;
+        if (src.indexOf("http") !== 0 && src.indexOf("data:image") !== 0) return;
+        if (src.length > 3000000) return;
+        if (img.naturalWidth && img.naturalWidth < 64) return;
+        if (images.indexOf(src) === -1) images.push(src);
       }});
     }}
     if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
@@ -467,6 +482,7 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
           generating: generating,
           text: isNew ? now.text : "",
           hrefs: hrefs,
+          images: images,
           message_count: now.count
         }}
       }}).then(function (res) {{

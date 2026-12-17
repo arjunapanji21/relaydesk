@@ -24,6 +24,8 @@ pub struct Observation {
     pub text: String,
     /// `href` attributes of anchors inside that element.
     pub hrefs: Vec<String>,
+    /// Image sources inside that element (AI-generated pictures).
+    pub images: Vec<String>,
 }
 
 use crate::types::ExtractedUrl;
@@ -35,6 +37,7 @@ pub struct CompletionTracker {
     stability_ms: i64,
     last_text: Option<String>,
     last_hrefs: Vec<String>,
+    last_images: Vec<String>,
     stable_since_ms: Option<i64>,
     completed: bool,
 }
@@ -47,6 +50,7 @@ impl CompletionTracker {
             stability_ms,
             last_text: None,
             last_hrefs: Vec::new(),
+            last_images: Vec::new(),
             stable_since_ms: None,
             completed: false,
         }
@@ -68,6 +72,7 @@ impl CompletionTracker {
             self.stable_since_ms = None;
             self.last_text = Some(obs.text.clone());
             self.last_hrefs = obs.hrefs.clone();
+            self.last_images = obs.images.clone();
             return false;
         }
         // Empty text never completes. A driver whose message selector
@@ -75,18 +80,23 @@ impl CompletionTracker {
         // empty-but-stable text and finish the job with an empty reply
         // (first real-device test, 2026-12-14). The host's reply
         // timeout fails such a job honestly instead.
-        if obs.text.trim().is_empty() {
+        // An image-only reply (picture, no caption) still completes:
+        // empty text blocks completion only when there are no images.
+        if obs.text.trim().is_empty() && obs.images.is_empty() {
             self.stable_since_ms = None;
             self.last_text = Some(obs.text.clone());
             self.last_hrefs = obs.hrefs.clone();
+            self.last_images = obs.images.clone();
             return false;
         }
         let changed = self.last_text.as_deref() != Some(obs.text.as_str())
-            || self.last_hrefs != obs.hrefs;
+            || self.last_hrefs != obs.hrefs
+            || self.last_images != obs.images;
         if changed {
-            // Phase B restarts: text or links moved.
+            // Phase B restarts: text, links, or images moved.
             self.last_text = Some(obs.text.clone());
             self.last_hrefs = obs.hrefs.clone();
+            self.last_images = obs.images.clone();
             self.stable_since_ms = Some(now_ms);
             return false;
         }
@@ -176,7 +186,21 @@ mod tests {
             generating,
             text: text.to_string(),
             hrefs: vec![],
+            images: vec![],
         }
+    }
+
+    #[test]
+    fn image_only_reply_completes() {
+        let mut t = CompletionTracker::new(2500);
+        let img = Observation {
+            generating: false,
+            text: String::new(),
+            hrefs: vec![],
+            images: vec!["https://example.com/cat.png".to_string()],
+        };
+        assert!(!t.observe(&img, 1000));
+        assert!(t.observe(&img, 3500), "stable image, empty text completes");
     }
 
     #[test]

@@ -107,6 +107,7 @@ pub fn complete_queue_item(
     queue_id: &str,
     reply_text: &str,
     urls: &[ExtractedUrl],
+    images: &[String],
 ) -> Result<String> {
     let (message_id, account_id, sender_alias) = conn.query_row(
         "SELECT w.message_id, w.account_id, a.alias FROM worker_queue w \
@@ -128,13 +129,14 @@ pub fn complete_queue_item(
             .collect::<Vec<_>>(),
     )
     .unwrap_or_else(|_| "[]".to_string());
+    let images_json = serde_json::to_string(images).unwrap_or_else(|_| "[]".to_string());
     let reply_id = new_id("msg");
     conn.execute(
         "INSERT INTO messages (id, thread_id, direction, sender_alias, target_directive, \
-         content_text, extracted_urls_json, status, created_at, completed_at) \
-         SELECT ?1, thread_id, 'inbound_ai', ?2, NULL, ?3, ?4, 'completed', ?5, ?5 \
-         FROM messages WHERE id = ?6",
-        params![reply_id, sender_alias, reply_text, urls_json, now, message_id],
+         content_text, extracted_urls_json, images_json, status, created_at, completed_at) \
+         SELECT ?1, thread_id, 'inbound_ai', ?2, NULL, ?3, ?4, ?5, 'completed', ?6, ?6 \
+         FROM messages WHERE id = ?7",
+        params![reply_id, sender_alias, reply_text, urls_json, images_json, now, message_id],
     )?;
     conn.execute(
         "UPDATE worker_queue SET status = 'done', finished_at = ?1 WHERE id = ?2",
@@ -339,7 +341,7 @@ mod tests {
             .unwrap();
         assert_eq!(status, "busy");
         // Completing the first job frees the worker for the second.
-        complete_queue_item(&conn, &first.id, "reply one", &[]).unwrap();
+        complete_queue_item(&conn, &first.id, "reply one", &[], &[]).unwrap();
         let second = pop_next_pending(&conn, "acc-1").unwrap().unwrap();
         assert_eq!(second.prompt_text, "second");
     }
@@ -364,7 +366,7 @@ mod tests {
             url: "https://drive.google.com/f/1".to_string(),
             domain: "drive.google.com".to_string(),
         }];
-        let reply_id = complete_queue_item(&conn, &item.id, "here it is", &urls).unwrap();
+        let reply_id = complete_queue_item(&conn, &item.id, "here it is", &urls, &[]).unwrap();
         let (dir, sender, text, urls_json, status): (String, String, String, String, String) = conn
             .query_row(
                 "SELECT direction, sender_alias, content_text, extracted_urls_json, status \

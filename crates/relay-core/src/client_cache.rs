@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS cached_messages (
     sender_alias TEXT NOT NULL,
     content_text TEXT NOT NULL,
     extracted_urls_json TEXT NOT NULL DEFAULT '[]',
+    images_json TEXT NOT NULL DEFAULT '[]',
     sync_status TEXT NOT NULL DEFAULT 'synced'
         CHECK (sync_status IN ('pending_upload', 'synced', 'failed')),
     created_at INTEGER NOT NULL
@@ -83,7 +84,19 @@ pub fn open_client_cache(path: &std::path::Path) -> SqlResult<Connection> {
 
 /// Create the 3-table cache schema (idempotent).
 pub fn apply_client_cache_schema(conn: &Connection) -> SqlResult<()> {
-    conn.execute_batch(CLIENT_CACHE_SCHEMA)
+    conn.execute_batch(CLIENT_CACHE_SCHEMA)?;
+    // Caches created before 2026-12-17 lack images_json.
+    let has_images: bool = conn
+        .prepare("PRAGMA table_info(cached_messages)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .any(|name| name == "images_json");
+    if !has_images {
+        conn.execute_batch(
+            "ALTER TABLE cached_messages ADD COLUMN images_json TEXT NOT NULL DEFAULT '[]'",
+        )?;
+    }
+    Ok(())
 }
 
 /// One paired host row (no token — see the module docs).
@@ -176,12 +189,15 @@ pub fn apply_snapshot(
     for message in messages {
         let urls_json = serde_json::to_string(&message.extracted_urls)
             .unwrap_or_else(|_| "[]".to_string());
+        let images_json = serde_json::to_string(&message.images)
+            .unwrap_or_else(|_| "[]".to_string());
         tx.execute(
             "INSERT INTO cached_messages (id, thread_id, client_msg_id, direction, sender_alias, \
-             content_text, extracted_urls_json, sync_status, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'synced', ?8) \
+             content_text, extracted_urls_json, images_json, sync_status, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'synced', ?9) \
              ON CONFLICT(id) DO UPDATE SET content_text = excluded.content_text, \
              extracted_urls_json = excluded.extracted_urls_json, \
+             images_json = excluded.images_json, \
              sync_status = CASE WHEN cached_messages.sync_status = 'pending_upload' \
                 THEN 'pending_upload' ELSE 'synced' END",
             params![
@@ -197,6 +213,7 @@ pub fn apply_snapshot(
                 message.sender_alias,
                 message.content_text,
                 urls_json,
+                images_json,
                 message.created_at,
             ],
         )?;
@@ -221,12 +238,14 @@ pub struct CachedMessage {
     pub sender_alias: String,
     pub content_text: String,
     pub extracted_urls: Vec<ExtractedUrl>,
+    pub images: Vec<String>,
     pub sync_status: String,
     pub created_at: i64,
 }
 
 fn cached_message_row(row: &rusqlite::Row) -> SqlResult<CachedMessage> {
     let urls_json: String = row.get(6)?;
+    let images_json: String = row.get(9)?;
     Ok(CachedMessage {
         id: row.get(0)?,
         thread_id: row.get(1)?,
@@ -235,6 +254,7 @@ fn cached_message_row(row: &rusqlite::Row) -> SqlResult<CachedMessage> {
         sender_alias: row.get(4)?,
         content_text: row.get(5)?,
         extracted_urls: serde_json::from_str(&urls_json).unwrap_or_default(),
+        images: serde_json::from_str(&images_json).unwrap_or_default(),
         sync_status: row.get(7)?,
         created_at: row.get(8)?,
     })
@@ -265,7 +285,7 @@ pub fn list_cached_messages(
 ) -> SqlResult<Vec<CachedMessage>> {
     let mut stmt = conn.prepare(
         "SELECT id, thread_id, client_msg_id, direction, sender_alias, content_text, \
-         extracted_urls_json, sync_status, created_at FROM cached_messages \
+         extracted_urls_json, sync_status, created_at, images_json FROM cached_messages \
          WHERE thread_id = ?1 ORDER BY created_at ASC, id ASC",
     )?;
     let rows = stmt.query_map(params![thread_id], cached_message_row)?;
@@ -319,7 +339,7 @@ pub fn mark_message_failed(conn: &Connection, client_msg_id: &str) -> SqlResult<
 pub fn pending_uploads(conn: &Connection) -> SqlResult<Vec<CachedMessage>> {
     let mut stmt = conn.prepare(
         "SELECT id, thread_id, client_msg_id, direction, sender_alias, content_text, \
-         extracted_urls_json, sync_status, created_at FROM cached_messages \
+         extracted_urls_json, sync_status, created_at, images_json FROM cached_messages \
          WHERE sync_status = 'pending_upload' ORDER BY created_at ASC",
     )?;
     let rows = stmt.query_map([], cached_message_row)?;

@@ -17,6 +17,11 @@ const MIGRATION_002: &str = include_str!("../../../migrations/002_tunnel_secret_
 const MIGRATION_003: &str =
     include_str!("../../../migrations/003_muse_submit_selector.sql");
 
+/// 2026-12-17: `migrations/004_message_images.sql` — `images_json`
+/// on messages so AI reply pictures relay into the chat.
+const MIGRATION_004: &str =
+    include_str!("../../../migrations/004_message_images.sql");
+
 /// Open (creating if needed) the RelayDesk database with the DATABASE.md
 /// §1.3 pragmas: WAL journal, synchronous NORMAL, foreign keys on.
 pub fn open_db(path: &std::path::Path) -> Result<Connection> {
@@ -53,6 +58,10 @@ pub fn apply_migrations(conn: &Connection) -> Result<()> {
     if version < 3 {
         conn.execute_batch(MIGRATION_003)?;
         conn.execute_batch("PRAGMA user_version = 3")?;
+    }
+    if version < 4 {
+        conn.execute_batch(MIGRATION_004)?;
+        conn.execute_batch("PRAGMA user_version = 4")?;
     }
     Ok(())
 }
@@ -240,13 +249,15 @@ pub fn update_worker_status(conn: &Connection, account_id: &str, status: &str) -
 pub fn list_messages(conn: &Connection, thread_id: &str) -> Result<Vec<Message>> {
     let mut stmt = conn.prepare(
         "SELECT id, thread_id, direction, sender_alias, target_directive, \
-         content_text, extracted_urls_json, status, error_reason, created_at, completed_at \
-         FROM messages WHERE thread_id = ?1 ORDER BY created_at ASC, id ASC",
+         content_text, extracted_urls_json, status, error_reason, created_at, completed_at, \
+         images_json FROM messages WHERE thread_id = ?1 ORDER BY created_at ASC, id ASC",
     )?;
     let rows = stmt.query_map(rusqlite::params![thread_id], |row| {
         let urls_json: String = row.get(6)?;
         let extracted_urls: Vec<ExtractedUrl> =
             serde_json::from_str(&urls_json).unwrap_or_default();
+        let images_json: String = row.get(11)?;
+        let images: Vec<String> = serde_json::from_str(&images_json).unwrap_or_default();
         Ok(Message {
             id: row.get(0)?,
             thread_id: row.get(1)?,
@@ -255,6 +266,7 @@ pub fn list_messages(conn: &Connection, thread_id: &str) -> Result<Vec<Message>>
             target_directive: row.get(4)?,
             content_text: row.get(5)?,
             extracted_urls,
+            images,
             status: row.get(7)?,
             error_reason: row.get(8)?,
             created_at: row.get(9)?,
@@ -333,7 +345,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         // 003 gave the builtin Muse driver a send-button selector.
         let submit: Option<String> = conn
             .query_row(
@@ -370,7 +382,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3, "re-running migrations must not re-apply 002/003");
+        assert_eq!(version, 4, "re-running migrations must not re-apply 002/003/004");
     }
 
     #[test]

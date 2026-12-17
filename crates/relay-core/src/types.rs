@@ -65,6 +65,9 @@ pub struct Message {
     pub target_directive: Option<String>,
     pub content_text: String,
     pub extracted_urls: Vec<ExtractedUrl>,
+    /// Image URLs relayed from the AI reply bubble (migration 004).
+    #[serde(default)]
+    pub images: Vec<String>,
     pub status: String,
     pub error_reason: Option<String>,
     pub created_at: i64,
