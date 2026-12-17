@@ -63,7 +63,17 @@
       let i = 0;
       const timer = setInterval(() => {
         caption.textContent = words.slice(0, ++i).join(' ');
-        if (i >= words.length) clearInterval(timer);
+        if (i >= words.length) {
+          clearInterval(timer);
+          // Providers often reply in more than one bubble: a second
+          // bubble follows the first (2026-12-17).
+          setTimeout(() => {
+            const second = document.createElement('div');
+            second.className = 'hatch-chat-groupable-bubble rounded-22';
+            second.textContent = 'Bubble kedua juga harus terkirim.';
+            chat.appendChild(second);
+          }, 800);
+        }
       }, 250);
     });
   </script>

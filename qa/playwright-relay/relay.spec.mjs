@@ -146,7 +146,7 @@ test('muse-calibrated: generalised bubble selector + Enter-only send', async ({ 
       const obs = rs.filter((r) => r.cmd === 'worker_report_result');
       return obs.length ? obs[obs.length - 1].payload.text : '';
     }, { timeout: 10_000 })
-    .toBe('Halo juga, prompt sampai dan dibalas.');
+    .toBe('Halo juga, prompt sampai dan dibalas.\n\nBubble kedua juga harus terkirim.');
 
   const rs = await reports(page);
   for (const r of rs.filter((x) => x.cmd === 'worker_report_result')) {
