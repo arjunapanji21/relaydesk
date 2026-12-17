@@ -19,6 +19,7 @@
 // apps/relayclient/.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
   Check,
   Copy,
   ExternalLink,
@@ -131,6 +132,40 @@ export default function App() {
   const [tunnelProfiles, setTunnelProfiles] = useState<TunnelProfile[]>([]);
   const [addError, setAddError] = useState<string | null>(null);
   const composerRef = useRef<HTMLInputElement>(null);
+  // Timeline scroll behaviour (2026-12-17): sending always scrolls
+  // to the bottom; an AI reply auto-scrolls only when the user is
+  // already near the bottom, otherwise a floating badge counts the
+  // new replies until they jump down.
+  const timelineRef = useRef<HTMLDivElement>(null);
+  const nearBottomRef = useRef(true);
+  const prevMessageIdsRef = useRef<Set<string> | null>(null);
+  const [newReplyCount, setNewReplyCount] = useState(0);
+
+  const scrollTimelineToBottom = useCallback((smooth = true) => {
+    const el = timelineRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    nearBottomRef.current = true;
+    setNewReplyCount(0);
+  }, []);
+
+  useEffect(() => {
+    const prev = prevMessageIdsRef.current;
+    const ids = new Set(messages.map((m) => m.id));
+    prevMessageIdsRef.current = ids;
+    if (prev === null) {
+      // First load: land on the newest message.
+      if (messages.length > 0) scrollTimelineToBottom(false);
+      return;
+    }
+    const added = messages.filter((m) => !prev.has(m.id));
+    if (added.length === 0) return;
+    if (added.some((m) => m.direction === "outbound_user") || nearBottomRef.current) {
+      scrollTimelineToBottom();
+    } else {
+      setNewReplyCount((c) => c + added.filter((m) => m.direction === "inbound_ai").length);
+    }
+  }, [messages, scrollTimelineToBottom]);
   // M5 keyboard shortcuts (DESIGN.md §5.6): global key handler below.
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -632,7 +667,17 @@ export default function App() {
               </span>
             </header>
 
-            <div className="flex-1 overflow-y-auto px-4 py-4">
+            <div className="relative flex min-h-0 flex-1 flex-col">
+            <div
+              ref={timelineRef}
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+                nearBottomRef.current = near;
+                if (near) setNewReplyCount(0);
+              }}
+              className="flex-1 overflow-y-auto px-4 py-4"
+            >
               {loading ? (
                 <div className="space-y-3">
                   <SkeletonBlock height={72} />
@@ -699,6 +744,19 @@ export default function App() {
                           {m.error_reason}
                         </p>
                       )}
+                      {(m.images ?? []).length > 0 && (
+                        <div className="mt-2 space-y-2">
+                          {(m.images ?? []).map((src) => (
+                            <img
+                              key={src.slice(0, 64)}
+                              src={src}
+                              alt="Image from AI reply"
+                              className="max-h-96 w-auto max-w-full rounded-lg border border-border-subtle"
+                              loading="lazy"
+                            />
+                          ))}
+                        </div>
+                      )}
                       {m.extracted_urls.length > 0 && (
                         <div className="mt-2 space-y-2">
                           {m.extracted_urls.map((u) => (
@@ -739,6 +797,17 @@ export default function App() {
                   ))}
                 </div>
               )}
+            </div>
+            {newReplyCount > 0 && (
+              <button
+                type="button"
+                onClick={() => scrollTimelineToBottom()}
+                className="absolute bottom-4 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[13px] font-medium text-white shadow-lg hover:opacity-90"
+              >
+                <ArrowDown size={14} strokeWidth={1.5} />
+                {newReplyCount} new {newReplyCount === 1 ? "reply" : "replies"}
+              </button>
+            )}
             </div>
 
             <div className="border-t border-border-subtle bg-surface px-4 py-3">
