@@ -161,4 +161,12 @@ test('muse-calibrated: generalised bubble selector + Enter-only send', async ({ 
   expect(await page.evaluate(() => window.__sendClicked)).toBeUndefined();
   expect(diag.payload.detail).toContain('fill=execCommand');
   expect(diag.payload.composer_cleared).toBe(true);
+  // The reply picture relays too, not just its caption.
+  const withImage = rs.filter(
+    (r) => r.cmd === 'worker_report_result' && (r.payload.images ?? []).length > 0,
+  );
+  expect(withImage.length).toBeGreaterThan(0);
+  expect(withImage[withImage.length - 1].payload.images).toContain(
+    'https://example.com/generated.png',
+  );
 });

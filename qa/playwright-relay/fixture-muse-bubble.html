@@ -53,10 +53,16 @@
       const reply = document.createElement('div');
       reply.className = 'hatch-chat-groupable-bubble rounded-22';
       chat.appendChild(reply);
+      const img = document.createElement('img');
+      img.src = 'https://example.com/generated.png';
+      img.width = 256; img.height = 256;
+      reply.appendChild(img);
+      const caption = document.createElement('span');
+      reply.appendChild(caption);
       const words = ['Halo', 'juga,', 'prompt', 'sampai', 'dan', 'dibalas.'];
       let i = 0;
       const timer = setInterval(() => {
-        reply.textContent = words.slice(0, ++i).join(' ');
+        caption.textContent = words.slice(0, ++i).join(' ');
         if (i >= words.length) clearInterval(timer);
       }, 250);
     });
