@@ -55,7 +55,23 @@
     "allow-save-picker-selectors-cmd",
     "allow-get-custom-selectors-cmd",
     "allow-get-worker-diag-cmd",
-    "allow-cancel-queue-item-cmd"
+    "allow-cancel-queue-item-cmd",
+    "allow-create-thread-cmd",
+    "allow-rename-thread-cmd",
+    "allow-delete-thread-cmd",
+    "allow-mark-thread-read-cmd",
+    "allow-search-messages-cmd",
+    "allow-update-driver-stability-cmd",
+    "allow-get-worker-diags-cmd",
+    "allow-check-worker-health-cmd",
+    "allow-get-profile-cmd",
+    "allow-create-profile-cmd",
+    "allow-update-profile-cmd",
+    "allow-verify-local-password-cmd",
+    "allow-change-local-password-cmd",
+    "allow-set-app-setting-cmd",
+    "allow-export-database-cmd",
+    "allow-import-database-cmd"
   ],
   "webviews": [
     "main"
