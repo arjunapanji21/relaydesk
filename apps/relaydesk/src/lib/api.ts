@@ -126,6 +126,7 @@ export interface TunnelSession {
 export interface TunnelStatus {
   wireproxy: "installed" | "not_installed";
   keychain_available: boolean;
+  secret_store: string;
   kill_switch: "disarmed" | "armed" | "triggered";
   kill_reason: string | null;
   session: TunnelSession | null;
@@ -266,6 +267,10 @@ export function stopTunnel(): Promise<void> {
 
 export function tunnelStatus(): Promise<TunnelStatus> {
   return invoke<TunnelStatus>("tunnel_status_cmd");
+}
+
+export function recheckTunnelEnvironment(): Promise<TunnelStatus> {
+  return invoke<TunnelStatus>("recheck_tunnel_environment_cmd");
 }
 
 export function resetKillSwitch(): Promise<void> {
