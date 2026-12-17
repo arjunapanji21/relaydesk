@@ -122,7 +122,10 @@ pub use queue::{
     queue_depth,
 };
 pub use router::{parse_mention, resolve_targets, ParsedMention, RouteError, Target, WorkerInfo};
-pub use secret_store::{decrypt_profile_secret, encrypt_profile_secret, MasterKeyStore, SecretError, UnavailableKeychain};
+pub use secret_store::{
+    decrypt_profile_secret, encrypt_profile_secret, FileMasterKeyStore, MasterKeyStore,
+    SecretError, UnavailableKeychain,
+};
 pub use sidecar::{
     materialize_ephemeral_conf, probe_exit_country, probe_socks5, resolve_wireproxy_binary,
     socks5_connect, spawn_wireproxy, wait_for_socks5, ExitProbe, WireproxyBinary,

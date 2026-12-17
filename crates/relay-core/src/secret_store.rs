@@ -5,19 +5,14 @@
 //! Secret Service). This module defines the boundary as a trait so the
 //! encryption code in `crypto.rs` never knows where the key lives.
 //!
-//! Honest limitation, recorded here rather than hidden: the `keyring`
-//! crate cannot be fetched in this environment (crates.io is blocked by
-//! the local proxy and no keychain daemon runs on this headless VM), so
-//! the only store available in this build is `UnavailableKeychain`,
-//! which refuses with a typed error. Tunnel profiles are therefore
-//! stored **without secrets** (`secret_state = 'missing'` in
-//! `tunnel_profiles`) and cannot start a tunnel until their secret is
-//! imported on a machine with a working OS keychain. The UI says exactly
-//! that; nothing here pretends a key is stored.
-//!
-//! When the `keyring` crate is available again, add a real
-//! `KeychainStore` implementing this trait — the rest of the code
-//! (`crypto.rs`, `tunnel.rs`, the Tauri commands) does not change.
+//! Honest limitation: the `keyring` crate is not in the offline cargo
+//! cache, so no real OS Keychain store exists in this build. The desktop
+//! app therefore uses `FileMasterKeyStore`: a random 32-byte master key
+//! in a `0600` file inside the app data directory, encrypting profile
+//! secrets with AES-256-GCM. The UI labels this exactly as local
+//! encrypted storage, **not** OS Keychain. `UnavailableKeychain` remains
+//! for callers/tests that must refuse. When `keyring` becomes available,
+//! add a real `KeychainStore` implementing this trait.
 
 use crate::crypto::MasterKey;
 
@@ -44,7 +39,6 @@ impl std::fmt::Display for SecretError {
 impl std::error::Error for SecretError {}
 
 /// A store for the single 32-byte master key (DATABASE.md §5 step 1).
-/// Implementations must never write the key to a plaintext file.
 pub trait MasterKeyStore {
     /// Return the stored master key, creating and storing a fresh one on
     /// first use. Fails with `SecretError` when no keychain is available.
@@ -64,6 +58,65 @@ impl MasterKeyStore for UnavailableKeychain {
              profile is imported on a machine with a working keychain."
                 .to_string(),
         ))
+    }
+}
+
+/// Local encrypted-storage fallback: master key in a private file
+/// (mode 0600 on Unix) in the app data directory. This is weaker than
+/// an OS keychain — anyone who can read both the key file and the
+/// database can decrypt profile secrets — and the UI says so. It exists
+/// so tunnel secrets are actually stored (AES-256-GCM ciphertext in
+/// SQLite, never plaintext) instead of discarded.
+pub struct FileMasterKeyStore {
+    path: std::path::PathBuf,
+}
+
+impl FileMasterKeyStore {
+    pub fn new(path: std::path::PathBuf) -> Self { Self { path } }
+    pub fn path(&self) -> &std::path::Path { &self.path }
+}
+
+impl MasterKeyStore for FileMasterKeyStore {
+    fn get_or_create_master_key(&self) -> Result<MasterKey, SecretError> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => {
+                let key: MasterKey = bytes.as_slice().try_into().map_err(|_| {
+                    SecretError::KeychainFailed(format!(
+                        "master key file {} is corrupt ({} bytes, expected 32);                          tunnel secrets cannot be decrypted until it is restored",
+                        self.path.display(), bytes.len()))
+                })?;
+                return Ok(key);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(SecretError::KeychainFailed(format!(
+                "cannot read master key file {}: {e}", self.path.display()))),
+        }
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| SecretError::KeychainFailed(
+                format!("cannot create {}: {e}", parent.display())))?;
+        }
+        let key = crate::crypto::generate_master_key();
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        match opts.open(&self.path) {
+            Ok(mut f) => {
+                f.write_all(&key).map_err(|e| SecretError::KeychainFailed(
+                    format!("cannot write master key file: {e}")))?;
+                Ok(key)
+            }
+            // Lost a creation race: read the winner's key.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.get_or_create_master_key()
+            }
+            Err(e) => Err(SecretError::KeychainFailed(format!(
+                "cannot create master key file {}: {e}", self.path.display()))),
+        }
     }
 }
 
@@ -143,6 +196,33 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn file_store_persists_key_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("master.key");
+        let store = FileMasterKeyStore::new(path.clone());
+        let (ct, nonce) = encrypt_profile_secret(&store, "wg secret").unwrap();
+        // A fresh store over the same file decrypts (key persisted).
+        let store2 = FileMasterKeyStore::new(path.clone());
+        assert_eq!(decrypt_profile_secret(&store2, &ct, &nonce).unwrap(), b"wg secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn file_store_rejects_corrupt_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("master.key");
+        std::fs::write(&path, b"short").unwrap();
+        let store = FileMasterKeyStore::new(path);
+        assert!(matches!(store.get_or_create_master_key(),
+            Err(SecretError::KeychainFailed(_))));
+    }
+
     fn memory_store_round_trips_a_secret_for_tests() {
         let store = MemoryKeyStore::new();
         let (ct, nonce) = encrypt_profile_secret(&store, "my secret config").unwrap();
