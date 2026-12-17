@@ -126,6 +126,7 @@ export default function App() {
                   target_directive: null,
                   content_text: msg.text,
                   extracted_urls: msg.extractedUrls,
+                  images: msg.images ?? [],
                   status: "completed",
                   error_reason: null,
                   created_at: msg.createdAt,
@@ -439,6 +440,19 @@ export default function App() {
                   </span>
                 </div>
                 <p className="mt-1 whitespace-pre-wrap text-[14px]">{m.content_text}</p>
+                {(m.images ?? []).length > 0 && (
+                  <div className="mt-2 space-y-2">
+                    {(m.images ?? []).map((src) => (
+                      <img
+                        key={src.slice(0, 64)}
+                        src={src}
+                        alt="Image from AI reply"
+                        className="max-h-80 w-auto max-w-full rounded-lg border border-border-subtle"
+                        loading="lazy"
+                      />
+                    ))}
+                  </div>
+                )}
                 {m.extracted_urls.length > 0 && (
                   <div className="mt-2 space-y-2">
                     {m.extracted_urls.map((u) => (
