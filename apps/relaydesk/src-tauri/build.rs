@@ -43,6 +43,7 @@ fn main() {
                 "start_tunnel_cmd",
                 "stop_tunnel_cmd",
                 "tunnel_status_cmd",
+                "recheck_tunnel_environment_cmd",
                 "reset_kill_switch_cmd",
                 "trip_kill_switch_cmd",
                 "list_worker_routing_cmd",
