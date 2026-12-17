@@ -69,7 +69,7 @@ pub fn pop_next_pending(conn: &Connection, account_id: &str) -> Result<Option<Qu
         return Ok(None);
     }
     let item = conn.query_row(
-        "SELECT id, message_id, account_id, prompt_text, status, created_at, started_at, finished_at \
+        "SELECT id, message_id, account_id, prompt_text, status, created_at, started_at, finished_at, attempt_count \
          FROM worker_queue WHERE account_id = ?1 AND status = 'pending' \
          ORDER BY created_at ASC, id ASC LIMIT 1",
         params![account_id],
@@ -225,7 +225,29 @@ fn queue_row(row: &rusqlite::Row) -> Result<QueueItem> {
         started_at: row.get(6)?,
         finished_at: row.get(7)?,
         alias: None,
+        attempt_count: row.get(8).unwrap_or(0),
     })
+}
+
+/// Requeue a timed-out job once (auto-retry). Caller decides eligibility
+/// (attempt_count = 0 and evidence the prompt reached the provider or
+/// never entered it). The attempt marker stays visible in queue/timeline.
+pub fn requeue_for_retry(conn: &Connection, queue_id: &str) -> Result<bool> {
+    let (message_id, account_id, attempts): (String, String, i64) = conn.query_row(
+        "SELECT message_id, account_id, attempt_count FROM worker_queue WHERE id = ?1",
+        params![queue_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if attempts >= 1 { return Ok(false); }
+    let now = now_ms();
+    conn.execute(
+        "UPDATE worker_queue SET status='pending', started_at=NULL, finished_at=NULL, attempt_count=attempt_count+1 WHERE id=?1",
+        params![queue_id])?;
+    conn.execute("UPDATE ai_accounts SET status='idle', updated_at=?1 WHERE id=?2", params![now, account_id])?;
+    conn.execute(
+        "UPDATE messages SET status='queued', error_reason='auto_retry_1' WHERE id=?1",
+        params![message_id])?;
+    Ok(true)
 }
 
 /// Pending + running depth for one worker (used by `@auto` fallback).
@@ -242,13 +264,13 @@ pub fn queue_depth(conn: &Connection, account_id: &str) -> Result<i64> {
 pub fn list_queue(conn: &Connection) -> Result<Vec<QueueItem>> {
     let mut stmt = conn.prepare(
         "SELECT w.id, w.message_id, w.account_id, w.prompt_text, w.status, \
-         w.created_at, w.started_at, w.finished_at, a.alias \
+         w.created_at, w.started_at, w.finished_at, w.attempt_count, a.alias \
          FROM worker_queue w JOIN ai_accounts a ON a.id = w.account_id \
          ORDER BY w.created_at DESC, w.rowid DESC",
     )?;
     let rows = stmt.query_map([], |row| {
         let mut item = queue_row(row)?;
-        item.alias = Some(row.get(8)?);
+        item.alias = Some(row.get(9)?);
         Ok(item)
     })?;
     rows.collect()

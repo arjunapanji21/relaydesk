@@ -110,12 +110,15 @@ pub use crypto::{
     parse_wireguard_conf, validate_profile, MasterKey, ProxyUrl, WireGuardConfig,
 };
 pub use db::{
-    apply_migrations, count_rows, crash_recovery, get_driver_detail, get_worker,
-    insert_worker, list_messages, list_site_drivers, list_threads, list_worker_infos,
-    list_workers, open_db, update_worker_status,
+    apply_migrations, count_rows, crash_recovery, create_thread, delete_thread,
+    get_driver_detail, get_setting, get_worker, insert_dispatch_diag, insert_worker,
+    list_dispatch_diags, list_messages, list_site_drivers, list_threads,
+    list_worker_infos, list_workers, mark_thread_read, open_db, rename_thread,
+    search_messages, set_setting, set_worker_health, update_driver_stability,
+    update_worker_status,
 };
 pub use queue::{
-    complete_queue_item, enqueue_dispatch, fail_queue_item, list_queue, pop_next_pending,
+    complete_queue_item, enqueue_dispatch, fail_queue_item, list_queue, pop_next_pending, requeue_for_retry,
     queue_depth,
 };
 pub use router::{parse_mention, resolve_targets, ParsedMention, RouteError, Target, WorkerInfo};
@@ -134,6 +137,6 @@ pub use tunnel::{
     set_worker_routing, update_tunnel_status, BypassDomain, GeoVerdict, KillSwitch,
     RouteDecision, TunnelProfile, WorkerRouting,
 };
-pub use types::{ExtractedUrl, Message, QueueItem, SiteDriver, SiteDriverDetail, Thread, Worker};
+pub use types::{DispatchDiag, ExtractedUrl, Message, QueueItem, SiteDriver, SiteDriverDetail, Thread, Worker};
 pub use util::{new_id, now_ms};
-pub use worker::{init_script, init_script_direct, init_script_smart, init_script_tunnel, inject_script, login_state_script, observer_script, partition_dir};
+pub use worker::{init_script, init_script_direct, init_script_smart, init_script_tunnel, inject_script, login_state_script, login_state_script_manual, observer_script, partition_dir};

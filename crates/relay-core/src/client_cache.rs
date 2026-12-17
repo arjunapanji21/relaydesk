@@ -274,6 +274,8 @@ pub fn list_cached_threads(conn: &Connection, host_id: &str) -> SqlResult<Vec<Th
             is_pinned: false,
             created_at: row.get(3)?,
             updated_at: row.get(4)?,
+            preview: None,
+            unread_count: 0,
         })
     })?;
     rows.collect()

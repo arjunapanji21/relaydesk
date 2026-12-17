@@ -10,6 +10,12 @@ pub struct Thread {
     pub is_pinned: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Latest message preview for the sidebar (filled by list_threads).
+    #[serde(default)]
+    pub preview: Option<String>,
+    /// Inbound replies newer than threads.last_read_at.
+    #[serde(default)]
+    pub unread_count: i64,
 }
 
 /// One isolated AI worker account (DATABASE.md §3.2, `ai_accounts`).
@@ -24,6 +30,13 @@ pub struct Worker {
     pub status: String,
     pub is_enabled: bool,
     pub last_used_at: Option<i64>,
+    /// Selector health: unknown | ok | needs_calibration | login.
+    #[serde(default)]
+    pub health_status: String,
+    #[serde(default)]
+    pub health_detail: Option<String>,
+    #[serde(default)]
+    pub health_checked_at: Option<i64>,
 }
 
 /// One site driver preset (DATABASE.md §3.1, `site_drivers`).
@@ -94,4 +107,20 @@ pub struct QueueItem {
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
     pub alias: Option<String>,
+    /// Auto-retry attempts already used (0 or 1).
+    #[serde(default)]
+    pub attempt_count: i64,
+}
+
+/// One persisted injection diagnostic (migration 005, last 20/worker).
+#[derive(Debug, Clone, Serialize)]
+pub struct DispatchDiag {
+    pub id: String,
+    pub account_id: String,
+    pub queue_id: String,
+    pub input_found: bool,
+    pub submit_action: String,
+    pub composer_cleared: bool,
+    pub detail: String,
+    pub created_at: i64,
 }

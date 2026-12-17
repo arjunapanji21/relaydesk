@@ -530,25 +530,42 @@ pub fn observer_script(driver: &SiteDriverDetail, account_id: &str, queue_id: &s
 /// itself never guesses. A page that is still loading reports both
 /// false and changes nothing.
 pub fn login_state_script(driver: &SiteDriverDetail, account_id: &str) -> String {
+    login_state_script_manual(driver, account_id, false)
+}
+
+/// Selector health probe (2026-12-17): besides the login signals, it
+/// reports whether the chat input and reply-bubble selectors still
+/// match, so a provider DOM change surfaces as "Perlu kalibrasi"
+/// instead of a silent 180s reply timeout. `manual` marks a
+/// user-triggered check (immediate verdict, no debounce).
+pub fn login_state_script_manual(driver: &SiteDriverDetail, account_id: &str, manual: bool) -> String {
     let input_sel = serde_json::to_string(&driver.input_selector).unwrap_or_default();
+    let message_sel = serde_json::to_string(&driver.message_selector).unwrap_or_default();
     let account_json = serde_json::to_string(account_id).unwrap_or_default();
     format!(
         r#"(function () {{
   var signedIn = !!document.querySelector({input_sel});
   var loginForm = !!document.querySelector('input[type="password"]');
+  var messageCount = 0;
+  try {{ messageCount = document.querySelectorAll({message_sel}).length; }} catch (e) {{}}
   if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
     window.__TAURI_INTERNALS__.invoke("worker_report_login_state", {{
       payload: {{
         account_id: {account_json},
         signed_in: signedIn,
-        login_form: loginForm
+        login_form: loginForm,
+        input_found: signedIn,
+        message_count: messageCount,
+        manual: {manual}
       }}
     }}).catch(function () {{}});
   }}
 }})();
 "#,
         input_sel = input_sel,
-        account_json = account_json
+        message_sel = message_sel,
+        account_json = account_json,
+        manual = if manual { "true" } else { "false" }
     )
 }
 

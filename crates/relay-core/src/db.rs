@@ -1,7 +1,7 @@
 use rusqlite::{Connection, Result};
 
 use crate::router::WorkerInfo;
-use crate::types::{ExtractedUrl, Message, SiteDriver, SiteDriverDetail, Thread, Worker};
+use crate::types::{DispatchDiag, ExtractedUrl, Message, SiteDriver, SiteDriverDetail, Thread, Worker};
 
 /// The migration, copied verbatim from the spec (DATABASE.md §1.3, §3, §4).
 /// Nothing in it is invented here; it lives in `migrations/001_init.sql`.
@@ -21,6 +21,12 @@ const MIGRATION_003: &str =
 /// on messages so AI reply pictures relay into the chat.
 const MIGRATION_004: &str =
     include_str!("../../../migrations/004_message_images.sql");
+
+/// 2026-12-17: `migrations/005_reliability.sql` — dispatch diagnostics
+/// history, queue attempt marker, worker selector health, thread
+/// last-read for unread badges.
+const MIGRATION_005: &str =
+    include_str!("../../../migrations/005_reliability.sql");
 
 /// Open (creating if needed) the RelayDesk database with the DATABASE.md
 /// §1.3 pragmas: WAL journal, synchronous NORMAL, foreign keys on.
@@ -63,6 +69,10 @@ pub fn apply_migrations(conn: &Connection) -> Result<()> {
         conn.execute_batch(MIGRATION_004)?;
         conn.execute_batch("PRAGMA user_version = 4")?;
     }
+    if version < 5 {
+        conn.execute_batch(MIGRATION_005)?;
+        conn.execute_batch("PRAGMA user_version = 5")?;
+    }
     Ok(())
 }
 
@@ -81,11 +91,17 @@ pub fn crash_recovery(conn: &Connection) -> Result<(usize, usize)> {
     Ok((queue_reset, workers_reset))
 }
 
-/// All threads, pinned first, then most recently updated.
+/// All threads, pinned first, then most recently updated, with the
+/// latest-message preview and unread inbound count for the sidebar.
 pub fn list_threads(conn: &Connection) -> Result<Vec<Thread>> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, is_pinned, created_at, updated_at FROM threads \
-         ORDER BY is_pinned DESC, updated_at DESC",
+        "SELECT t.id, t.title, t.is_pinned, t.created_at, t.updated_at, \
+         (SELECT CASE WHEN m.direction='inbound_ai' THEN '@' || m.sender_alias || ': ' || m.content_text \
+                      ELSE 'Anda: ' || m.content_text END \
+          FROM messages m WHERE m.thread_id = t.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1), \
+         (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id \
+          AND m.direction='inbound_ai' AND m.created_at > t.last_read_at) \
+         FROM threads t ORDER BY t.is_pinned DESC, t.updated_at DESC",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok(Thread {
@@ -94,6 +110,116 @@ pub fn list_threads(conn: &Connection) -> Result<Vec<Thread>> {
             is_pinned: row.get::<_, i64>(2)? != 0,
             created_at: row.get(3)?,
             updated_at: row.get(4)?,
+            preview: row.get(5)?,
+            unread_count: row.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn create_thread(conn: &Connection, id: &str, title: &str) -> Result<Thread> {
+    let now = crate::util::now_ms();
+    conn.execute(
+        "INSERT INTO threads (id, title, is_pinned, created_at, updated_at, last_read_at) VALUES (?1,?2,0,?3,?3,?3)",
+        rusqlite::params![id, title, now])?;
+    Ok(Thread { id: id.into(), title: title.into(), is_pinned: false, created_at: now, updated_at: now, preview: None, unread_count: 0 })
+}
+
+pub fn rename_thread(conn: &Connection, id: &str, title: &str) -> Result<usize> {
+    conn.execute("UPDATE threads SET title=?1, updated_at=?2 WHERE id=?3",
+        rusqlite::params![title, crate::util::now_ms(), id])
+}
+
+/// Delete a thread with its messages and queue rows. Refuses to delete
+/// the last remaining thread so the chat always has a home.
+pub fn delete_thread(conn: &Connection, id: &str) -> Result<bool> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))?;
+    if count <= 1 { return Ok(false); }
+    conn.execute("DELETE FROM worker_queue WHERE message_id IN (SELECT id FROM messages WHERE thread_id=?1)", rusqlite::params![id])?;
+    conn.execute("DELETE FROM messages WHERE thread_id=?1", rusqlite::params![id])?;
+    Ok(conn.execute("DELETE FROM threads WHERE id=?1", rusqlite::params![id])? > 0)
+}
+
+pub fn mark_thread_read(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute("UPDATE threads SET last_read_at=?1 WHERE id=?2",
+        rusqlite::params![crate::util::now_ms(), id])?;
+    Ok(())
+}
+
+/// Search messages inside one thread (case-insensitive substring).
+pub fn search_messages(conn: &Connection, thread_id: &str, query: &str) -> Result<Vec<Message>> {
+    let pattern = format!("%{}%", query.replace('%', "").replace('_', ""));
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, direction, sender_alias, target_directive, content_text, \
+         extracted_urls_json, status, error_reason, created_at, completed_at, images_json \
+         FROM messages WHERE thread_id=?1 AND content_text LIKE ?2 ORDER BY created_at ASC LIMIT 100")?;
+    let rows = stmt.query_map(rusqlite::params![thread_id, pattern], |row| {
+        let urls_json: String = row.get(6)?;
+        let images_json: String = row.get(11)?;
+        Ok(Message {
+            id: row.get(0)?, thread_id: row.get(1)?, direction: row.get(2)?,
+            sender_alias: row.get(3)?, target_directive: row.get(4)?, content_text: row.get(5)?,
+            extracted_urls: serde_json::from_str(&urls_json).unwrap_or_default(),
+            images: serde_json::from_str(&images_json).unwrap_or_default(),
+            status: row.get(7)?, error_reason: row.get(8)?, created_at: row.get(9)?,
+            completed_at: row.get(10)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    match conn.query_row("SELECT value FROM app_settings WHERE key=?1", rusqlite::params![key], |r| r.get(0)) {
+        Ok(v) => Ok(Some(v)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES (?1,?2,?3) \
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        rusqlite::params![key, value, crate::util::now_ms()])?;
+    Ok(())
+}
+
+pub fn update_driver_stability(conn: &Connection, driver_id: &str, stability_ms: i64) -> Result<usize> {
+    conn.execute("UPDATE site_drivers SET stability_ms=?1 WHERE id=?2",
+        rusqlite::params![stability_ms, driver_id])
+}
+
+pub fn set_worker_health(conn: &Connection, account_id: &str, status: &str, detail: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE ai_accounts SET health_status=?1, health_detail=?2, health_checked_at=?3 WHERE id=?4",
+        rusqlite::params![status, detail, crate::util::now_ms(), account_id])?;
+    Ok(())
+}
+
+/// Persist one dispatch diagnostic, keeping only the last 20 per worker.
+pub fn insert_dispatch_diag(conn: &Connection, diag: &DispatchDiag) -> Result<()> {
+    conn.execute(
+        "INSERT INTO dispatch_diagnostics (id, account_id, queue_id, input_found, submit_action, composer_cleared, detail, created_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        rusqlite::params![diag.id, diag.account_id, diag.queue_id, diag.input_found as i64,
+            diag.submit_action, diag.composer_cleared as i64, diag.detail, diag.created_at])?;
+    conn.execute(
+        "DELETE FROM dispatch_diagnostics WHERE account_id=?1 AND id NOT IN \
+         (SELECT id FROM dispatch_diagnostics WHERE account_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT 20)",
+        rusqlite::params![diag.account_id])?;
+    Ok(())
+}
+
+pub fn list_dispatch_diags(conn: &Connection, account_id: &str) -> Result<Vec<DispatchDiag>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, account_id, queue_id, input_found, submit_action, composer_cleared, detail, created_at \
+         FROM dispatch_diagnostics WHERE account_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT 20")?;
+    let rows = stmt.query_map(rusqlite::params![account_id], |row| {
+        Ok(DispatchDiag {
+            id: row.get(0)?, account_id: row.get(1)?, queue_id: row.get(2)?,
+            input_found: row.get::<_, i64>(3)? != 0, submit_action: row.get(4)?,
+            composer_cleared: row.get::<_, i64>(5)? != 0, detail: row.get(6)?,
+            created_at: row.get(7)?,
         })
     })?;
     rows.collect()
@@ -103,7 +229,7 @@ pub fn list_threads(conn: &Connection) -> Result<Vec<Thread>> {
 pub fn list_workers(conn: &Connection) -> Result<Vec<Worker>> {
     let mut stmt = conn.prepare(
         "SELECT id, alias, display_name, driver_id, partition_dir, network_mode, status, \
-         is_enabled, last_used_at FROM ai_accounts ORDER BY alias ASC",
+         is_enabled, last_used_at, health_status, health_detail, health_checked_at FROM ai_accounts ORDER BY alias ASC",
     )?;
     let rows = stmt.query_map([], worker_row)?;
     rows.collect()
@@ -160,7 +286,7 @@ pub fn get_driver_detail(conn: &Connection, driver_id: &str) -> Result<Option<Si
 pub fn get_worker(conn: &Connection, account_id: &str) -> Result<Option<Worker>> {
     let row = conn.query_row(
         "SELECT id, alias, display_name, driver_id, partition_dir, network_mode, status, \
-         is_enabled, last_used_at FROM ai_accounts WHERE id = ?1",
+         is_enabled, last_used_at, health_status, health_detail, health_checked_at FROM ai_accounts WHERE id = ?1",
         rusqlite::params![account_id],
         worker_row,
     );
@@ -182,6 +308,9 @@ fn worker_row(row: &rusqlite::Row) -> Result<Worker> {
         status: row.get(6)?,
         is_enabled: row.get::<_, i64>(7)? != 0,
         last_used_at: row.get(8)?,
+        health_status: row.get::<_, Option<String>>(9)?.unwrap_or_else(|| "unknown".into()),
+        health_detail: row.get(10)?,
+        health_checked_at: row.get(11)?,
     })
 }
 
@@ -305,7 +434,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 11, "DATABASE.md §3 defines 11 tables");
+        assert_eq!(tables, 12, "11 spec tables + dispatch_diagnostics (005)");
 
         let indexes: i64 = conn
             .query_row(
@@ -314,7 +443,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(indexes, 5, "DATABASE.md §4.1 defines 5 indexes");
+        assert_eq!(indexes, 6, "5 spec indexes + idx_diag_account_created (005)");
 
         assert_eq!(count_rows(&conn, "site_drivers").unwrap(), 6);
         assert_eq!(count_rows(&conn, "smart_bypass_domains").unwrap(), 3);
@@ -345,7 +474,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         // 003 gave the builtin Muse driver a send-button selector.
         let submit: Option<String> = conn
             .query_row(
@@ -382,7 +511,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4, "re-running migrations must not re-apply 002/003/004");
+        assert_eq!(version, 5, "re-running migrations must not re-apply 002-005");
     }
 
     #[test]
@@ -424,6 +553,41 @@ mod tests {
 
         // A second recovery run is a no-op.
         assert_eq!(crash_recovery(&conn).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn reliability_005_threads_settings_diag_health() {
+        let (_dir, conn) = test_db();
+        apply_migrations(&conn).unwrap();
+        let t = create_thread(&conn, "thread-2", "Riset").unwrap();
+        assert_eq!(rename_thread(&conn, &t.id, "Riset Kompetitor").unwrap(), 1);
+        conn.execute("INSERT INTO messages (id, thread_id, direction, sender_alias, content_text, created_at) VALUES ('m1','thread-2','inbound_ai','muse_1','halo dunia', 1)", []).unwrap();
+        conn.execute("UPDATE threads SET last_read_at=0 WHERE id='thread-2'", []).unwrap();
+        let threads = list_threads(&conn).unwrap();
+        let t2 = threads.iter().find(|x| x.id == "thread-2").unwrap();
+        assert_eq!(t2.unread_count, 1);
+        assert!(t2.preview.as_deref().unwrap().contains("halo dunia"));
+        mark_thread_read(&conn, "thread-2").unwrap();
+        assert_eq!(list_threads(&conn).unwrap().iter().find(|x| x.id=="thread-2").unwrap().unread_count, 0);
+        assert_eq!(search_messages(&conn, "thread-2", "dunia").unwrap().len(), 1);
+        assert!(delete_thread(&conn, "thread-2").unwrap());
+        assert!(!delete_thread(&conn, "thread-general").unwrap(), "last thread protected");
+        set_setting(&conn, "profile_name", "Arjuna").unwrap();
+        assert_eq!(get_setting(&conn, "profile_name").unwrap().as_deref(), Some("Arjuna"));
+        assert_eq!(update_driver_stability(&conn, "muse", 3500).unwrap(), 1);
+        conn.execute("INSERT INTO ai_accounts (id, alias, display_name, driver_id, partition_dir, status, created_at, updated_at) VALUES ('acc-9','muse_9','Muse 9','muse','p','idle',1,1)", []).unwrap();
+        set_worker_health(&conn, "acc-9", "needs_calibration", "input tidak ditemukan").unwrap();
+        assert_eq!(get_worker(&conn, "acc-9").unwrap().unwrap().health_status, "needs_calibration");
+        for i in 0..25 {
+            insert_dispatch_diag(&conn, &DispatchDiag {
+                id: format!("d{i}"), account_id: "acc-9".into(), queue_id: "q".into(),
+                input_found: true, submit_action: "enter".into(), composer_cleared: true,
+                detail: "fill=execCommand".into(), created_at: i,
+            }).unwrap();
+        }
+        let diags = list_dispatch_diags(&conn, "acc-9").unwrap();
+        assert_eq!(diags.len(), 20, "only last 20 kept");
+        assert_eq!(diags[0].id, "d24");
     }
 
     #[test]
