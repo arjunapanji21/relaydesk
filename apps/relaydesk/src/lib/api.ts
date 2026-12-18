@@ -124,7 +124,7 @@ export interface TunnelSession {
 }
 
 export interface TunnelStatus {
-  wireproxy: "installed" | "not_installed";
+  wireproxy: "bundled" | "installed" | "not_installed";
   keychain_available: boolean;
   secret_store: string;
   kill_switch: "disarmed" | "armed" | "triggered";
