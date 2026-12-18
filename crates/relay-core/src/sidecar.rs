@@ -1,11 +1,15 @@
 //! `wireproxy` sidecar manager (PRD FR-NET-01, DESIGN.md §2.2,
 //! FLOWCHART.md §2).
 //!
-//! The sidecar is an external binary — it is **not** vendored into the
-//! repo and never downloaded by this code. The manager resolves it from
-//! the host `PATH` (or an explicit path handed in by the caller) and
-//! reports `not installed` honestly when it is absent, refusing to start
-//! a tunnel rather than pretending one is up.
+//! The sidecar binary is bundled with the desktop app as a Tauri
+//! `externalBin` (fetched and checksum-verified in CI from the official
+//! windtf/wireproxy releases; never committed to the repo and never
+//! downloaded by this code at runtime). Resolution order: bundled
+//! candidate directories first (next to the app executable / resources),
+//! then an explicit path, then the host `PATH` — so local dev builds
+//! without the bundled binary still work with a `brew install wireproxy`
+//! copy. When nothing is found it reports `not installed` honestly and
+//! refuses to start a tunnel rather than pretending one is up.
 //!
 //! Ephemeral secret handling (DESIGN.md §2.2 step 2): the decrypted
 //! WireGuard config is written to a temporary file with `0600`
@@ -29,22 +33,70 @@ pub const SIDECAR_START_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one probe attempt may take.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How the `wireproxy` binary was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireproxySource {
+    /// Bundled inside the app (Tauri externalBin) — no install needed.
+    Bundled,
+    /// Explicit path or a copy on the host `PATH` (dev fallback).
+    SystemPath,
+}
+
 /// Where the `wireproxy` binary was found, or that it was not found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireproxyBinary {
-    /// Absolute path to an executable `wireproxy` binary.
-    Found(PathBuf),
-    /// No `wireproxy` binary is installed on this machine.
+    /// Path to an executable `wireproxy` binary and where it came from.
+    Found { path: PathBuf, source: WireproxySource },
+    /// No `wireproxy` binary is available on this machine.
     NotInstalled,
 }
 
-/// Resolve the `wireproxy` binary: an explicit path first, then every
-/// directory on `PATH`. Never downloads anything.
-pub fn resolve_wireproxy_binary(explicit_path: Option<&str>) -> WireproxyBinary {
+impl WireproxyBinary {
+    pub fn path(&self) -> Option<&PathBuf> {
+        match self {
+            WireproxyBinary::Found { path, .. } => Some(path),
+            WireproxyBinary::NotInstalled => None,
+        }
+    }
+    pub fn source(&self) -> Option<WireproxySource> {
+        match self {
+            WireproxyBinary::Found { source, .. } => Some(*source),
+            WireproxyBinary::NotInstalled => None,
+        }
+    }
+}
+
+/// Candidate file names for the bundled sidecar inside a directory.
+/// Tauri externalBin lands next to the app executable as plain
+/// `wireproxy` (`wireproxy.exe` on Windows).
+fn bundled_candidates(dir: &std::path::Path) -> [PathBuf; 2] {
+    [dir.join("wireproxy"), dir.join("wireproxy.exe")]
+}
+
+/// Resolve the `wireproxy` binary: bundled candidate directories first,
+/// then an explicit path, then every directory on `PATH`.
+/// Never downloads anything.
+pub fn resolve_wireproxy_binary(
+    bundled_dirs: &[PathBuf],
+    explicit_path: Option<&str>,
+) -> WireproxyBinary {
+    for dir in bundled_dirs {
+        for candidate in bundled_candidates(dir) {
+            if is_executable(&candidate) {
+                return WireproxyBinary::Found {
+                    path: candidate,
+                    source: WireproxySource::Bundled,
+                };
+            }
+        }
+    }
     if let Some(path) = explicit_path {
         let p = PathBuf::from(path);
         if is_executable(&p) {
-            return WireproxyBinary::Found(p);
+            return WireproxyBinary::Found {
+                path: p,
+                source: WireproxySource::SystemPath,
+            };
         }
     }
     if let Ok(path_var) = std::env::var("PATH") {
@@ -52,7 +104,10 @@ pub fn resolve_wireproxy_binary(explicit_path: Option<&str>) -> WireproxyBinary 
             for name in ["wireproxy", "wireproxy.exe"] {
                 let candidate = dir.join(name);
                 if is_executable(&candidate) {
-                    return WireproxyBinary::Found(candidate);
+                    return WireproxyBinary::Found {
+                        path: candidate,
+                        source: WireproxySource::SystemPath,
+                    };
                 }
             }
         }
@@ -357,7 +412,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let old_path = std::env::var("PATH").unwrap_or_default();
         std::env::set_var("PATH", tmp.path().as_os_str());
-        let found = resolve_wireproxy_binary(None);
+        let found = resolve_wireproxy_binary(&[], None);
         std::env::set_var("PATH", old_path);
         assert_eq!(found, WireproxyBinary::NotInstalled);
     }
@@ -373,12 +428,53 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert_eq!(
-            resolve_wireproxy_binary(Some(path.to_str().unwrap())),
-            WireproxyBinary::Found(path)
+            resolve_wireproxy_binary(&[], Some(path.to_str().unwrap())),
+            WireproxyBinary::Found {
+                path: path.clone(),
+                source: WireproxySource::SystemPath
+            }
         );
         assert_eq!(
-            resolve_wireproxy_binary(Some("/nonexistent/wireproxy")),
+            resolve_wireproxy_binary(&[], Some("/nonexistent/wireproxy")),
             WireproxyBinary::NotInstalled
+        );
+    }
+
+    #[test]
+    fn resolve_prefers_bundled_over_path() {
+        let bundled = tempfile::tempdir().unwrap();
+        let bundled_bin = bundled.path().join("wireproxy");
+        std::fs::write(&bundled_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let path_dir = tempfile::tempdir().unwrap();
+        let path_bin = path_dir.path().join("wireproxy");
+        std::fs::write(&path_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for b in [&bundled_bin, &path_bin] {
+                std::fs::set_permissions(b, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", path_dir.path().as_os_str());
+        let found = resolve_wireproxy_binary(&[bundled.path().to_path_buf()], None);
+        // Empty bundled dir falls back to PATH.
+        let empty = tempfile::tempdir().unwrap();
+        let fallback = resolve_wireproxy_binary(&[empty.path().to_path_buf()], None);
+        std::env::set_var("PATH", old_path);
+        assert_eq!(
+            found,
+            WireproxyBinary::Found {
+                path: bundled_bin,
+                source: WireproxySource::Bundled
+            }
+        );
+        assert_eq!(
+            fallback,
+            WireproxyBinary::Found {
+                path: path_bin,
+                source: WireproxySource::SystemPath
+            }
         );
     }
 
