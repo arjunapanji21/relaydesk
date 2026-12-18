@@ -45,6 +45,12 @@ jobs:
         working-directory: apps/relaydesk/src-tauri
         run: cargo test --workspace
 
+      # Bundle wireproxy inside the app (Tauri externalBin) so users do
+      # not need `brew install wireproxy`. Pinned version + SHA-256
+      # verified; the binary itself is never committed to the repo.
+      - name: Fetch bundled wireproxy sidecar
+        run: python3 .github/scripts/fetch-wireproxy.py
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
