@@ -226,3 +226,14 @@ docs/                  PRD, DESIGN, DATABASE, FLOWCHART, guides (v1.3.0)
 - Langkah 2 panduan kini merekomendasikan Proton VPN Free (akun gratis boleh unduh .conf WireGuard; pilih manual server US-FREE#… agar exit terkunci US, bukan rekomendasi otomatis; 1 koneksi; PrivateKey seperti password; server Free bisa berotasi; Windscribe Free tidak bisa generate config WireGuard).
 - Verifikasi lokal: script fetch dijalankan nyata di VM (linux amd64, checksum cocok, binary 10.363.042 byte, `--help` jalan); cargo test relay-core **116 passed** (tes baru resolusi bundled > PATH + fallback); npm build desktop lolos (JS 383,93 kB); cargo check src-tauri bersih; YAML build.yml valid. Playwright tidak disentuh.
 - Gap jujur: kehadiran binary di dalam artefak .dmg/.msi/.AppImage hanya terbukti oleh run CI + retest Mac Arjuna. `cargo check`/build lokal tanpa file binaries/ gagal di build.rs Tauri (externalBin wajib ada) — dev lokal jalankan `python3 .github/scripts/fetch-wireproxy.py` sekali; fallback PATH tetap berlaku runtime bila binary terbundel tidak executable.
+
+## 2026-12-18 — Fix CI: fetch wireproxy sebelum Rust tests
+
+- Build RelayDesk run #156–#163 gagal di step Rust tests: build script
+  Tauri mewajibkan file sidecar `binaries/wireproxy-<triple>` ada saat
+  src-tauri dikompilasi, tetapi step "Fetch bundled wireproxy sidecar"
+  berada setelah Rust tests sehingga ter-skip dan file belum ada.
+- Fix: step fetch dipindah ke urutan kedua di job test-and-build, tepat
+  setelah checkout dan sebelum semua step cargo (Rust tests, Build Tauri
+  app). Verifikasi checksum SHA-256 di script tidak berubah; job
+  playwright-relay tidak disentuh. YAML tervalidasi (python yaml).
