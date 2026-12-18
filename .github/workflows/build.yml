@@ -17,6 +17,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Bundle wireproxy inside the app (Tauri externalBin) so users do
+      # not need `brew install wireproxy`. Pinned version + SHA-256
+      # verified; the binary itself is never committed to the repo.
+      # MUST run before any cargo step that compiles src-tauri: Tauri's
+      # build script fails if binaries/wireproxy-<triple> is missing
+      # (runs #156-#163 failed at Rust tests for exactly this reason).
+      - name: Fetch bundled wireproxy sidecar
+        run: python3 .github/scripts/fetch-wireproxy.py
+
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
@@ -44,12 +53,6 @@ jobs:
       - name: Rust tests
         working-directory: apps/relaydesk/src-tauri
         run: cargo test --workspace
-
-      # Bundle wireproxy inside the app (Tauri externalBin) so users do
-      # not need `brew install wireproxy`. Pinned version + SHA-256
-      # verified; the binary itself is never committed to the repo.
-      - name: Fetch bundled wireproxy sidecar
-        run: python3 .github/scripts/fetch-wireproxy.py
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
