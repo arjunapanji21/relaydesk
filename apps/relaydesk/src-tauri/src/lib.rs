@@ -1203,7 +1203,7 @@ fn tunnel_status_cmd(state: State<'_, AppState>) -> Result<TunnelStatusView, Str
     state.tunnel.status(&db)
 }
 
-/// Re-probe wireproxy on PATH after installation, then return status.
+/// Re-probe wireproxy (bundled first, then PATH), then return status.
 #[tauri::command]
 fn recheck_tunnel_environment_cmd(
     state: State<'_, AppState>,
@@ -2232,6 +2232,21 @@ pub fn run() {
                     path.parent()
                         .map(|d| d.join("tunnel-master.key"))
                         .unwrap_or_else(|| std::path::PathBuf::from("tunnel-master.key")),
+                    // Bundled wireproxy (Tauri externalBin) lands next to
+                    // the app executable; resources dir is the fallback
+                    // location on some bundle layouts.
+                    {
+                        let mut dirs = Vec::new();
+                        if let Ok(exe) = std::env::current_exe() {
+                            if let Some(dir) = exe.parent() {
+                                dirs.push(dir.to_path_buf());
+                            }
+                        }
+                        if let Ok(res) = app.path().resource_dir() {
+                            dirs.push(res);
+                        }
+                        dirs
+                    },
                 ),
                 bridge: bridge_runtime,
                 picker: Mutex::new(HashMap::new()),

@@ -6,8 +6,10 @@
 //! (profiles, routing, bypass domains) lives in SQLite via `relay_core`.
 //!
 //! Honest limits, enforced here rather than papered over:
-//! * No `wireproxy` binary on this machine → `start_tunnel` refuses
-//!   with "wireproxy is not installed" and the DB profile stays
+//! * `wireproxy` ships bundled inside the app (Tauri externalBin,
+//!   fetched + checksum-verified in CI); resolution falls back to an
+//!   explicit path / host `PATH` for dev builds. If no binary is found
+//!   anywhere, `start_tunnel` refuses and the DB profile stays
 //!   `disconnected`. It never pretends a tunnel is up.
 //! * No OS keychain crate is available offline, so profile secrets are
 //!   AES-256-GCM ciphertext in SQLite under a master key in a `0600`
@@ -28,7 +30,7 @@ use relay_core::{
     get_tunnel_profile_secret, list_bypass_domains, list_worker_routing, probe_exit_country,
     probe_socks5, resolve_wireproxy_binary, set_tunnel_verified, spawn_wireproxy,
     update_tunnel_status, wait_for_socks5, GeoVerdict, KillSwitch, SmartProxyState,
-    FileMasterKeyStore, TunnelProfile, WireproxyBinary, SIDECAR_START_TIMEOUT,
+    FileMasterKeyStore, TunnelProfile, WireproxyBinary, WireproxySource, SIDECAR_START_TIMEOUT,
 };
 use relay_core::now_ms;
 use rusqlite::Connection;
@@ -50,7 +52,7 @@ pub struct TunnelSession {
 /// Runtime snapshot the Tunnel view polls.
 #[derive(Debug, Clone, Serialize)]
 pub struct TunnelStatusView {
-    /// "installed" | "not_installed"
+    /// "bundled" | "installed" | "not_installed"
     pub wireproxy: String,
     /// Whether a real OS keychain is available (false in this build).
     pub keychain_available: bool,
@@ -87,6 +89,8 @@ pub struct TunnelRuntime {
     pub sidecar: Mutex<Option<Child>>,
     /// Binary resolution; re-probed by `recheck_environment`.
     pub wireproxy: Mutex<WireproxyBinary>,
+    /// Directories checked first for the bundled sidecar binary.
+    pub bundled_dirs: Vec<std::path::PathBuf>,
     /// Master-key store for profile secrets (local encrypted file).
     pub secret_store: FileMasterKeyStore,
     /// Shared state for the Smart Auto-Bypass proxy (bypass rules +
@@ -101,25 +105,27 @@ impl TunnelRuntime {
         smart_state: Arc<Mutex<SmartProxyState>>,
         smart_port: Option<u16>,
         master_key_path: std::path::PathBuf,
+        bundled_dirs: Vec<std::path::PathBuf>,
     ) -> Self {
         Self {
             kill_switch: Mutex::new(KillSwitch::Disarmed),
             session: Mutex::new(None),
             sidecar: Mutex::new(None),
-            wireproxy: Mutex::new(resolve_wireproxy_binary(None)),
+            wireproxy: Mutex::new(resolve_wireproxy_binary(&bundled_dirs, None)),
+            bundled_dirs,
             secret_store: FileMasterKeyStore::new(master_key_path),
             smart_state,
             smart_port,
         }
     }
 
-    /// Re-probe wireproxy on PATH (after the user installs it) without
+    /// Re-probe wireproxy (bundled dirs first, then PATH) without
     /// restarting the app. Note: a GUI app inherits PATH at launch, so
-    /// a binary installed into a directory not on that PATH still needs
-    /// an app restart — the guide in the UI says so.
+    /// a fallback binary installed into a directory not on that PATH
+    /// still needs an app restart — the guide in the UI says so.
     pub fn recheck_environment(&self) {
         if let Ok(mut w) = self.wireproxy.lock() {
-            *w = resolve_wireproxy_binary(None);
+            *w = resolve_wireproxy_binary(&self.bundled_dirs, None);
         }
     }
 
@@ -190,7 +196,7 @@ impl TunnelRuntime {
         }
         self.recheck_environment();
         let binary = match &*self.wireproxy.lock().map_err(|e| e.to_string())? {
-            WireproxyBinary::Found(path) => path.clone(),
+            WireproxyBinary::Found { path, .. } => path.clone(),
             WireproxyBinary::NotInstalled => {
                 let _ = update_tunnel_status(conn, profile_id, "error");
                 return Err(
@@ -453,7 +459,11 @@ impl TunnelRuntime {
         let ks = self.lock_kill_switch()?;
         Ok(TunnelStatusView {
             wireproxy: match &*self.wireproxy.lock().map_err(|e| e.to_string())? {
-                WireproxyBinary::Found(_) => "installed".to_string(),
+                WireproxyBinary::Found {
+                    source: WireproxySource::Bundled,
+                    ..
+                } => "bundled".to_string(),
+                WireproxyBinary::Found { .. } => "installed".to_string(),
                 WireproxyBinary::NotInstalled => "not_installed".to_string(),
             },
             keychain_available: false,
