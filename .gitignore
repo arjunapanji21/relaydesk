@@ -16,3 +16,7 @@ dist-ssr/
 .DS_Store
 .vscode/*
 !.vscode/extensions.json
+
+# Bundled wireproxy sidecar binary — fetched + checksum-verified in CI,
+# never committed (see .github/scripts/fetch-wireproxy.py)
+apps/relaydesk/src-tauri/binaries/
