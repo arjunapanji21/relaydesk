@@ -287,8 +287,8 @@ export default function TunnelView() {
               </button>
             </div>
             <ul className="mt-3 space-y-1.5">
-              <CheckItem ok={status?.wireproxy === "installed"} label="wireproxy terpasang"
-                hint={status?.wireproxy === "installed" ? "binary ditemukan di PATH." : "belum ditemukan — ikuti Langkah 1, lalu klik Periksa ulang."} />
+              <CheckItem ok={(status?.wireproxy === "bundled" || status?.wireproxy === "installed")} label="wireproxy siap"
+                hint={status?.wireproxy === "bundled" ? "terbundel di dalam aplikasi — tidak perlu install apa pun." : status?.wireproxy === "installed" ? "binary ditemukan di PATH (fallback)." : "belum ditemukan — build resmi membundelnya; untuk build dev ikuti catatan fallback Langkah 1, lalu Periksa ulang."} />
               <CheckItem ok={status?.secret_store === "local_encrypted_file"} label="Penyimpanan secret siap"
                 hint="secret profil tersimpan terenkripsi lokal (AES-256-GCM, kunci master file 0600 di folder data aplikasi) — bukan OS Keychain." />
               <CheckItem ok={profiles.some((pr) => pr.secret_state === "stored")} label="Profil dengan secret tersimpan"
@@ -300,21 +300,31 @@ export default function TunnelView() {
             </ul>
             <ol className="mt-4 list-decimal space-y-3 pl-5 text-[13px] leading-relaxed text-text-secondary">
               <li>
-                <span className="font-medium text-text-primary">Install wireproxy.</span>{" "}
-                macOS: <CopyCommand command="brew install wireproxy" />. Alternatif: unduh binary dari{" "}
-                <span className="font-mono text-[12.5px]">github.com/pufferffish/wireproxy</span> (Releases),
-                lalu letakkan di folder yang ada di PATH, mis. <CopyCommand command="sudo mv wireproxy /usr/local/bin/" />.
-                Windows: unduh <span className="font-mono text-[12.5px]">wireproxy.exe</span> dari Releases dan tambahkan foldernya ke PATH.
-                Linux: unduh binary dari Releases ke <span className="font-mono text-[12.5px]">/usr/local/bin</span>.
-                Setelah install klik <span className="font-medium text-text-primary">Periksa ulang</span>; bila tetap tidak ditemukan,
-                tutup dan buka lagi RelayDesk agar PATH dibaca ulang.
+                <span className="font-medium text-text-primary">wireproxy sudah terbundel.</span>{" "}
+                Build resmi RelayDesk membawa binary wireproxy di dalam aplikasi — tidak perlu
+                <span className="font-mono text-[12.5px]"> brew install</span> atau install manual apa pun,
+                checklist di atas langsung hijau. Catatan fallback untuk build dev tanpa bundle:
+                macOS <CopyCommand command="brew install wireproxy" />, atau unduh dari
+                <span className="font-mono text-[12.5px]"> github.com/windtf/wireproxy</span> (Releases)
+                dan letakkan di PATH, lalu klik <span className="font-medium text-text-primary">Periksa ulang</span>;
+                bila tetap tidak ditemukan, tutup dan buka lagi RelayDesk agar PATH dibaca ulang.
+                Di macOS build belum ditandatangani: <CopyCommand command="xattr -cr /Applications/RelayDesk.app" />
+                sekali setelah install mencakup binary terbundel di dalamnya.
               </li>
               <li>
                 <span className="font-medium text-text-primary">Siapkan konfigurasi WireGuard.</span>{" "}
-                Dari provider VPN/VPS Anda, ambil file <span className="font-mono text-[12.5px]">.conf</span> yang berisi
-                <span className="font-mono text-[12.5px]"> PrivateKey</span>, <span className="font-mono text-[12.5px]">Peer</span>, dan
-                <span className="font-mono text-[12.5px]"> Endpoint</span> server negara tujuan (mis. US).
-                Jangan pernah membagikan PrivateKey ke siapa pun.
+                Sumber gratis yang direkomendasikan: <span className="font-medium text-text-primary">Proton VPN Free</span> —
+                akun gratisnya boleh mengunduh file konfigurasi WireGuard <span className="font-mono text-[12.5px]">.conf</span>.
+                Buat akun gratis di <span className="font-mono text-[12.5px]">proton.me</span>, login ke
+                <span className="font-mono text-[12.5px]"> account.protonvpn.com</span> → Downloads → WireGuard configuration,
+                lalu <span className="font-medium text-text-primary">pilih manual server Free US (US-FREE#…)</span>,
+                jangan terima rekomendasi otomatisnya, supaya exit terkunci ke US. Klik Create, Download .conf,
+                tempel isinya ke profil di Langkah 3 dengan negara diharapkan US; geo guard fail-closed
+                memverifikasi negara exit saat Start. Catatan: akun Free hanya 1 koneksi; PrivateKey di dalam
+                .conf perlakukan seperti password, jangan pernah dibagikan; daftar server Free bisa berotasi —
+                bila endpoint mati, generate config baru. Windscribe Free tidak bisa membuat config WireGuard
+                (generatornya khusus berbayar), jadi tidak direkomendasikan untuk ini. Provider/VPS berbayar
+                lain juga bisa, selama memberi file .conf berisi PrivateKey, Peer, dan Endpoint.
               </li>
               <li>
                 <span className="font-medium text-text-primary">Buat profil di bawah.</span>{" "}
@@ -338,10 +348,16 @@ export default function TunnelView() {
             </ol>
             <div className="mt-4 rounded-lg bg-elevated px-3 py-2 text-[12px] leading-relaxed text-text-secondary">
               <span className="font-medium text-text-primary">Troubleshooting:</span>{" "}
-              wireproxy tidak ditemukan setelah install → Periksa ulang, lalu restart aplikasi bila perlu.
+              wireproxy belum siap → pada build resmi seharusnya terbundel; klik Periksa ulang, dan di macOS pastikan xattr -cr sudah dijalankan sekali. Build dev tanpa bundle → install fallback Langkah 1 lalu restart aplikasi.
               Negara exit tidak cocok → .conf menunjuk server negara lain. Port bentrok → ganti port profil
               (1024–65535). Profil lama bertanda tanpa secret → hapus dan buat ulang agar secret tersimpan.
             </div>
+            <p className="mt-3 text-[12px] leading-relaxed text-text-secondary">
+              wireproxy © Tsz Fung Wong dan kontributor wireproxy
+              (github.com/windtf/wireproxy), dipakai di bawah lisensi ISC-nya;
+              binary terbundel diambil dari rilis resmi dan diverifikasi
+              checksum SHA-256 saat build.
+            </p>
           </section>
 
           {/* Environment — what this machine can actually do. */}
@@ -351,11 +367,13 @@ export default function TunnelView() {
               <li className="flex items-center gap-2">
                 <Network size={15} strokeWidth={1.5} />
                 wireproxy:{" "}
-                {status?.wireproxy === "installed" ? (
-                  <span className="text-status-emerald">installed</span>
+                {status?.wireproxy === "bundled" ? (
+                  <span className="text-status-emerald">terbundel di aplikasi</span>
+                ) : status?.wireproxy === "installed" ? (
+                  <span className="text-status-emerald">installed (PATH)</span>
                 ) : (
                   <span className="text-status-rose">
-                    not installed — install wireproxy to start a tunnel
+                    tidak ditemukan — build dev tanpa bundle perlu fallback Langkah 1
                   </span>
                 )}
               </li>
@@ -380,8 +398,8 @@ export default function TunnelView() {
               </li>
             </ul>
             <p className="mt-2 text-[12px] leading-relaxed text-text-secondary">
-              Tunnel nyata butuh konfigurasi WireGuard Anda sendiri dan binary
-              wireproxy. Tidak ada koneksi palsu di sini: profil tanpa secret
+              Tunnel nyata butuh konfigurasi WireGuard Anda sendiri; binary
+              wireproxy terbundel di build resmi. Tidak ada koneksi palsu di sini: profil tanpa secret
               tersimpan tidak bisa start, dan tunnel yang negara exit-nya tidak
               terverifikasi memblokir dispatch geo-locked.
             </p>
@@ -548,7 +566,7 @@ export default function TunnelView() {
                 {profiles.map((p) => {
                   const isActive = p.id === activeProfileId;
                   const canStart =
-                    status?.wireproxy === "installed" &&
+                    (status?.wireproxy === "bundled" || status?.wireproxy === "installed") &&
                     p.secret_state === "stored" &&
                     !isActive &&
                     status?.kill_switch !== "triggered";
@@ -598,7 +616,7 @@ export default function TunnelView() {
                             type="button"
                             disabled={!canStart || busy !== null}
                             title={
-                              status?.wireproxy !== "installed"
+                              (status?.wireproxy !== "bundled" && status?.wireproxy !== "installed")
                                 ? "wireproxy is not installed"
                                 : p.secret_state !== "stored"
                                   ? "No secret stored for this profile"
