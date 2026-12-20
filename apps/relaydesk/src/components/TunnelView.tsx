@@ -12,7 +12,8 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   Check,
-  Copy,
+  ChevronDown,
+  FileUp,
   Globe,
   KeyRound,
   Network,
@@ -61,18 +62,30 @@ function formatTime(ms: number): string {
 }
 
 
-function CopyCommand({ command }: { command: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <span className="inline-flex items-center gap-1.5">
-      <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[12.5px]">{command}</code>
-      <button type="button" aria-label={`Salin perintah ${command}`} title="Salin"
-        onClick={() => { navigator.clipboard?.writeText(command).catch(() => undefined); setCopied(true); }}
-        className="rounded p-1 text-text-secondary hover:bg-elevated">
-        {copied ? <Check size={13} strokeWidth={1.5} /> : <Copy size={13} strokeWidth={1.5} />}
-      </button>
-    </span>
-  );
+
+type ConfSummary = { fileName: string; endpoint: string; address: string; dns: string | null };
+
+// Parse only the non-secret structure of a WireGuard .conf for display.
+// Keys are checked for presence only and never shown or logged.
+function parseWireGuardConf(text: string): { endpoint: string; address: string; dns: string | null } | null {
+  const get = (section: string, key: string) => {
+    const m = text.match(new RegExp(`\\[${section}\\][\\s\\S]*?(?:^|\\n)\\s*${key}\\s*=\\s*(.+)`, "i"));
+    return m ? m[1].trim() : null;
+  };
+  if (!get("Interface", "PrivateKey") || !get("Peer", "PublicKey")) return null;
+  const endpoint = get("Peer", "Endpoint");
+  const address = get("Interface", "Address");
+  if (!endpoint || !address) return null;
+  return { endpoint, address, dns: get("Interface", "DNS") };
+}
+
+function nameFromFile(fileName: string): string {
+  return fileName.replace(/\.conf$/i, "").replace(/^wireguard[_-]?conf[_-]?/i, "");
+}
+
+function countryFromName(name: string): string | null {
+  const m = name.toUpperCase().match(/(?:^|[-_ ])([A-Z]{2})(?:[-_ ]|$)/);
+  return m ? m[1] : null;
 }
 
 function CheckItem({ ok, label, hint }: { ok: boolean; label: string; hint: string }) {
@@ -146,6 +159,10 @@ export default function TunnelView() {
   const [formPort, setFormPort] = useState("25344");
   const [formCountry, setFormCountry] = useState("US");
   const [formDefault, setFormDefault] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [confSummary, setConfSummary] = useState<ConfSummary | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
   const [bypassDomain, setBypassDomain] = useState("");
   const [bypassSubs, setBypassSubs] = useState(true);
   const [bypassProfile, setBypassProfile] = useState("");
@@ -220,8 +237,33 @@ export default function TunnelView() {
       setFormPort("25344");
       setFormCountry("US");
       setFormDefault(false);
+      setConfSummary(null);
+      setFileError(null);
+      setManualOpen(false);
       setCreateOpen(false);
     });
+  }
+
+
+  async function handleConfFile(file: File) {
+    setFileError(null);
+    const text = await file.text();
+    const parsed = parseWireGuardConf(text);
+    if (!parsed) {
+      setConfSummary(null);
+      setFileError("File ini bukan konfigurasi WireGuard yang valid — harus ada [Interface] PrivateKey/Address dan [Peer] PublicKey/Endpoint. Unduh ulang .conf dari Proton lalu coba lagi.");
+      return;
+    }
+    const name = nameFromFile(file.name);
+    const country = countryFromName(name) ?? countryFromName(file.name);
+    setFormConfig(text);
+    setFormProtocol("wireguard");
+    setFormName(name);
+    if (country) {
+      setFormCountry(country);
+      setFormDefault(country === "US");
+    }
+    setConfSummary({ fileName: file.name, ...parsed });
   }
 
   async function changeRouting(
@@ -292,65 +334,49 @@ export default function TunnelView() {
               <CheckItem ok={status?.secret_store === "local_encrypted_file"} label="Penyimpanan secret siap"
                 hint="secret profil tersimpan terenkripsi lokal (AES-256-GCM, kunci master file 0600 di folder data aplikasi) — bukan OS Keychain." />
               <CheckItem ok={profiles.some((pr) => pr.secret_state === "stored")} label="Profil dengan secret tersimpan"
-                hint={profiles.some((pr) => pr.secret_state === "stored") ? "ada profil siap start." : "belum ada — buat profil di Langkah 3 (profil lama tanpa secret harus dibuat ulang)."} />
+                hint={profiles.some((pr) => pr.secret_state === "stored") ? "ada profil siap start." : "belum ada — upload .conf di Langkah 2 (profil lama tanpa secret harus dibuat ulang)."} />
               <CheckItem ok={!!status?.session} label="Tunnel berjalan"
                 hint={status?.session ? `${status.session.profile_name} aktif.` : "belum ada sesi aktif — start dari daftar profil."} />
               <CheckItem ok={!!status?.session?.exit_country} label="Negara exit terverifikasi"
                 hint={status?.session?.exit_country ? `exit teramati ${status.session.exit_country}.` : "belum teramati; worker yang mewajibkan exit US diblokir (fail-closed) sampai terverifikasi."} />
             </ul>
-            <ol className="mt-4 list-decimal space-y-3 pl-5 text-[13px] leading-relaxed text-text-secondary">
+            <p className="mt-3 text-[13px] text-text-secondary">
+              wireproxy terbundel di aplikasi — tidak perlu install apa pun.
+            </p>
+            <ol className="mt-3 list-decimal space-y-3 pl-5 text-[13px] leading-relaxed text-text-secondary">
               <li>
-                <span className="font-medium text-text-primary">wireproxy sudah terbundel.</span>{" "}
-                Build resmi RelayDesk membawa binary wireproxy di dalam aplikasi — tidak perlu
-                <span className="font-mono text-[12.5px]"> brew install</span> atau install manual apa pun,
-                checklist di atas langsung hijau. Catatan fallback untuk build dev tanpa bundle:
-                macOS <CopyCommand command="brew install wireproxy" />, atau unduh dari
-                <span className="font-mono text-[12.5px]"> github.com/windtf/wireproxy</span> (Releases)
-                dan letakkan di PATH, lalu klik <span className="font-medium text-text-primary">Periksa ulang</span>;
-                bila tetap tidak ditemukan, tutup dan buka lagi RelayDesk agar PATH dibaca ulang.
-                Di macOS build belum ditandatangani: <CopyCommand command="xattr -cr /Applications/RelayDesk.app" />
-                sekali setelah install mencakup binary terbundel di dalamnya.
-              </li>
-              <li>
-                <span className="font-medium text-text-primary">Siapkan konfigurasi WireGuard.</span>{" "}
-                Sumber gratis yang direkomendasikan: <span className="font-medium text-text-primary">Proton VPN Free</span> —
-                akun gratisnya boleh mengunduh file konfigurasi WireGuard <span className="font-mono text-[12.5px]">.conf</span>.
+                <span className="font-medium text-text-primary">Ambil file .conf dari Proton VPN Free.</span>{" "}
                 Buat akun gratis di <span className="font-mono text-[12.5px]">proton.me</span>, login ke
                 <span className="font-mono text-[12.5px]"> account.protonvpn.com</span> → Downloads → WireGuard configuration,
-                lalu <span className="font-medium text-text-primary">pilih manual server Free US (US-FREE#…)</span>,
-                jangan terima rekomendasi otomatisnya, supaya exit terkunci ke US. Klik Create, Download .conf,
-                tempel isinya ke profil di Langkah 3 dengan negara diharapkan US; geo guard fail-closed
-                memverifikasi negara exit saat Start. Catatan: akun Free hanya 1 koneksi; PrivateKey di dalam
-                .conf perlakukan seperti password, jangan pernah dibagikan; daftar server Free bisa berotasi —
-                bila endpoint mati, generate config baru. Windscribe Free tidak bisa membuat config WireGuard
-                (generatornya khusus berbayar), jadi tidak direkomendasikan untuk ini. Provider/VPS berbayar
-                lain juga bisa, selama memberi file .conf berisi PrivateKey, Peer, dan Endpoint.
+                lalu <span className="font-medium text-text-primary">pilih manual server Free US (US-FREE#…)</span> —
+                jangan terima rekomendasi otomatisnya — supaya exit terkunci ke US. Klik Create, lalu Download file .conf.
+                Catatan: akun Free hanya 1 koneksi; PrivateKey di dalam .conf perlakukan seperti password, jangan
+                dibagikan; daftar server Free bisa berotasi, generate ulang bila endpoint mati. Windscribe Free tidak
+                bisa membuat config WireGuard (khusus berbayar).
               </li>
               <li>
-                <span className="font-medium text-text-primary">Buat profil di bawah.</span>{" "}
-                Klik New profile, isi nama, port SOCKS lokal (default 25344, ganti bila bentrok),
-                negara yang diharapkan (mis. US), tempel isi .conf, lalu Create profile.
-                Centang <span className="font-medium text-text-primary">Default US tunnel</span> bila profil ini yang dipakai
-                worker US Tunnel secara default. Secret langsung tersimpan terenkripsi lokal, bukan plaintext.
+                <span className="font-medium text-text-primary">Upload .conf di bawah.</span>{" "}
+                Klik New profile, pilih atau seret file .conf — nama profil, negara, dan ringkasannya terisi
+                otomatis. Periksa nama/negara/port (default 25344), lalu Create profile. Secret tersimpan
+                terenkripsi lokal, bukan plaintext. Input manual tersedia bila Anda lebih suka menempel teks.
               </li>
               <li>
-                <span className="font-medium text-text-primary">Start dan verifikasi.</span>{" "}
-                Klik Start pada profil. RelayDesk menjalankan wireproxy, menunggu port SOCKS5 menjawab,
-                lalu memeriksa negara exit. Bila negara teramati berbeda dari yang diharapkan, tunnel
-                dihentikan (fail-closed) — periksa server pada .conf Anda.
+                <span className="font-medium text-text-primary">Start dan verifikasi exit US.</span>{" "}
+                Klik Start pada profil dan tunggu checklist negara exit terverifikasi US. Bila exit teramati
+                bukan US, tunnel dihentikan (fail-closed) — periksa server pada .conf Anda.
               </li>
               <li>
-                <span className="font-medium text-text-primary">Arahkan worker.</span>{" "}
-                Di Per-worker routing, ubah worker ke US Tunnel dan pilih profilnya, atau pakai
-                Smart Auto-Bypass untuk domain tertentu saja. Kill switch: bila tunnel mati di tengah,
-                dispatch worker tunnel diblokir sampai Anda me-reset-nya — traffic tidak pernah bocor ke Direct.
+                <span className="font-medium text-text-primary">Arahkan worker, kirim prompt tes.</span>{" "}
+                Di Per-worker routing ubah worker ke US Tunnel dan pilih profilnya, atau pakai Smart
+                Auto-Bypass untuk domain tertentu. Kill switch: bila tunnel mati di tengah, dispatch worker
+                tunnel diblokir sampai di-reset — traffic tidak pernah bocor ke Direct.
               </li>
             </ol>
             <div className="mt-4 rounded-lg bg-elevated px-3 py-2 text-[12px] leading-relaxed text-text-secondary">
               <span className="font-medium text-text-primary">Troubleshooting:</span>{" "}
-              wireproxy belum siap → pada build resmi seharusnya terbundel; klik Periksa ulang, dan di macOS pastikan xattr -cr sudah dijalankan sekali. Build dev tanpa bundle → install fallback Langkah 1 lalu restart aplikasi.
-              Negara exit tidak cocok → .conf menunjuk server negara lain. Port bentrok → ganti port profil
-              (1024–65535). Profil lama bertanda tanpa secret → hapus dan buat ulang agar secret tersimpan.
+              negara exit tidak cocok → .conf menunjuk server negara lain, generate ulang dari server US-FREE.
+              Port bentrok → ganti port profil (1024–65535). Profil lama tanpa secret → hapus dan buat ulang.
+              Endpoint mati → unduh .conf baru dari Proton.
             </div>
             <p className="mt-3 text-[12px] leading-relaxed text-text-secondary">
               wireproxy © Tsz Fung Wong dan kontributor wireproxy
@@ -373,7 +399,7 @@ export default function TunnelView() {
                   <span className="text-status-emerald">installed (PATH)</span>
                 ) : (
                   <span className="text-status-rose">
-                    tidak ditemukan — build dev tanpa bundle perlu fallback Langkah 1
+                    tidak ditemukan — klik Periksa ulang; build resmi membundelnya
                   </span>
                 )}
               </li>
@@ -484,74 +510,67 @@ export default function TunnelView() {
 
             {createOpen && (
               <div className="mt-3 space-y-2 rounded-lg border border-border-subtle p-3">
-                <input
-                  type="text"
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                  placeholder="Profile name, e.g. US WireGuard"
-                  aria-label="Profile name"
-                  className="w-full rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 text-[13px] outline-none placeholder:text-text-secondary"
-                />
-                <div className="flex gap-2">
-                  <select
-                    value={formProtocol}
-                    onChange={(e) => setFormProtocol(e.target.value)}
-                    aria-label="Protocol"
-                    className="rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 text-[13px] outline-none"
-                  >
-                    <option value="wireguard">WireGuard</option>
-                    <option value="socks5">SOCKS5</option>
-                    <option value="http">HTTP proxy</option>
-                  </select>
-                  <input
-                    type="text"
-                    value={formPort}
-                    onChange={(e) => setFormPort(e.target.value)}
-                    placeholder="SOCKS port"
-                    aria-label="Local SOCKS port"
-                    className="w-32 rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 font-mono text-[12.5px] outline-none"
-                  />
-                  <input
-                    type="text"
-                    value={formCountry}
-                    onChange={(e) => setFormCountry(e.target.value)}
-                    placeholder="US"
-                    aria-label="Expected country"
-                    className="w-20 rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 font-mono text-[12.5px] outline-none"
-                  />
-                </div>
-                <textarea
-                  value={formConfig}
-                  onChange={(e) => setFormConfig(e.target.value)}
-                  placeholder={
-                    formProtocol === "wireguard"
-                      ? "Paste the WireGuard .conf text (PrivateKey, Peer, Endpoint)"
-                      : "Proxy URL, e.g. socks5://user:pass@host:1080"
-                  }
-                  aria-label="Tunnel config"
-                  rows={4}
-                  className="w-full rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 font-mono text-[12.5px] outline-none placeholder:text-text-secondary"
-                />
-                <label className="flex items-center gap-2 text-[13px] text-text-secondary">
-                  <input
-                    type="checkbox"
-                    checked={formDefault}
-                    onChange={(e) => setFormDefault(e.target.checked)}
-                  />
-                  Default US tunnel
+                <label
+                  onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files[0]; if (f) void handleConfFile(f); }}
+                  className={`flex cursor-pointer flex-col items-center gap-1 rounded-lg border border-dashed px-3 py-5 text-center ${dragOver ? "border-accent bg-elevated" : "border-border-subtle hover:bg-elevated"}`}
+                >
+                  <FileUp size={20} strokeWidth={1.5} className="text-text-secondary" />
+                  <span className="text-[13px] font-medium">Upload file .conf WireGuard</span>
+                  <span className="text-[12px] text-text-secondary">Klik untuk memilih, atau seret file ke sini. File dibaca lokal, tidak diunggah ke mana pun.</span>
+                  <input type="file" accept=".conf,text/plain" className="hidden" aria-label="Upload file .conf"
+                    onChange={(e) => { const f = e.target.files?.[0]; if (f) void handleConfFile(f); e.target.value = ""; }} />
                 </label>
+                {fileError && <p className="rounded-lg border border-status-rose/40 px-3 py-2 text-[13px] text-status-rose">{fileError}</p>}
+                {confSummary && (
+                  <p className="rounded-lg bg-elevated px-3 py-2 font-mono text-[12.5px] text-text-secondary">
+                    {confSummary.fileName} · endpoint {confSummary.endpoint} · address {confSummary.address}
+                    {confSummary.dns ? ` · DNS ${confSummary.dns}` : ""}
+                  </p>
+                )}
+                <input type="text" value={formName} onChange={(e) => setFormName(e.target.value)}
+                  placeholder="Nama profil, mis. US-FREE-113" aria-label="Nama profil"
+                  className="w-full rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 text-[13px] outline-none placeholder:text-text-secondary" />
+                <div className="flex gap-2">
+                  <input type="text" value={formPort} onChange={(e) => setFormPort(e.target.value)}
+                    placeholder="Port SOCKS" aria-label="Port SOCKS lokal"
+                    className="w-32 rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 font-mono text-[12.5px] outline-none" />
+                  <input type="text" value={formCountry} onChange={(e) => { setFormCountry(e.target.value); setFormDefault(e.target.value.toUpperCase() === "US"); }}
+                    placeholder="US" aria-label="Negara diharapkan"
+                    className="w-20 rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 font-mono text-[12.5px] outline-none" />
+                  <label className="flex items-center gap-2 text-[13px] text-text-secondary">
+                    <input type="checkbox" checked={formDefault} onChange={(e) => setFormDefault(e.target.checked)} />
+                    Default US tunnel
+                  </label>
+                </div>
+                <button type="button" onClick={() => setManualOpen((o) => !o)}
+                  className="inline-flex items-center gap-1 text-[13px] text-text-secondary hover:text-text-primary">
+                  <ChevronDown size={14} strokeWidth={1.5} className={manualOpen ? "rotate-180" : ""} />
+                  Input manual
+                </button>
+                {manualOpen && (
+                  <div className="space-y-2">
+                    <select value={formProtocol} onChange={(e) => setFormProtocol(e.target.value)} aria-label="Protokol"
+                      className="rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 text-[13px] outline-none">
+                      <option value="wireguard">WireGuard</option>
+                      <option value="socks5">SOCKS5</option>
+                      <option value="http">HTTP proxy</option>
+                    </select>
+                    <textarea value={formConfig} onChange={(e) => { setFormConfig(e.target.value); setConfSummary(null); }}
+                      placeholder={formProtocol === "wireguard" ? "Tempel isi file .conf WireGuard (PrivateKey, Peer, Endpoint)" : "URL proxy, mis. socks5://user:pass@host:1080"}
+                      aria-label="Konfigurasi tunnel" rows={4}
+                      className="w-full rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 font-mono text-[12.5px] outline-none placeholder:text-text-secondary" />
+                  </div>
+                )}
                 <p className="text-[12px] leading-relaxed text-text-secondary">
-                  Konfigurasi divalidasi lalu tersimpan terenkripsi lokal
-                  (AES-256-GCM, kunci master file 0600 — bukan OS Keychain).
-                  Plaintext tidak pernah ditulis ke database atau log.
+                  Konfigurasi divalidasi lalu tersimpan terenkripsi lokal (AES-256-GCM, kunci master file 0600 — bukan OS Keychain). Plaintext tidak pernah ditulis ke database atau log.
                 </p>
-                <button
-                  type="button"
+                <button type="button"
                   disabled={busy === "create" || formName.trim() === "" || formConfig.trim() === ""}
                   onClick={createProfile}
-                  className="rounded-lg bg-accent px-3 py-1.5 text-[13px] font-medium text-white disabled:opacity-50"
-                >
-                  Create profile
+                  className="rounded-lg bg-accent px-3 py-1.5 text-[13px] font-medium text-white disabled:opacity-50">
+                  Buat profil
                 </button>
               </div>
             )}
