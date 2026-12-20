@@ -237,3 +237,22 @@ docs/                  PRD, DESIGN, DATABASE, FLOWCHART, guides (v1.3.0)
   setelah checkout dan sebelum semua step cargo (Rust tests, Build Tauri
   app). Verifikasi checksum SHA-256 di script tidak berubah; job
   playwright-relay tidak disentuh. YAML tervalidasi (python yaml).
+
+## 2026-12-21 — Tunnel Manager disederhanakan: upload .conf
+
+- Pembuatan profil: jalur utama upload file .conf (klik/seret, dibaca lokal
+  di frontend), validasi struktur client-side, nama otomatis dari nama file
+  (mis. WireGuard_Conf-US-FREE-113.conf -> US-FREE-113), tebakan negara dari
+  awalan nama (US-FREE -> US, dapat diedit), port default 25344, Default US
+  tunnel otomatis untuk US. Ringkasan tampil tanpa secret (endpoint, address,
+  DNS). File tidak valid ditolak dengan pesan Indonesia. Input manual
+  (tempel teks + protokol) tetap ada sebagai opsi collapsible. Backend
+  create-profile dan enkripsi secret lokal tidak berubah; isi file tidak
+  pernah di-log.
+- Panduan diringkas: tutorial instalasi wireproxy dihapus (terbundel, satu
+  baris status). Fokus 4 langkah: ambil .conf Proton VPN Free (pilih manual
+  US-FREE), upload di sini, Start + verifikasi exit US fail-closed, arahkan
+  worker + prompt tes. Troubleshooting singkat.
+- Verifikasi: cargo test relay-core lolos, npm build desktop lolos, cargo
+  check src-tauri bersih. Tunnel live tetap perlu retest Mac Arjuna dengan
+  .conf-nya.
