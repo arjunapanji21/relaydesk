@@ -266,10 +266,10 @@ impl TunnelRuntime {
         if !probe.reachable {
             let _ = child.kill();
             let _ = update_tunnel_status(conn, profile_id, "error");
-            return Err(
-                "wireproxy is up but the exit-country probe could not reach ipinfo.io — tunnel not started"
-                    .to_string(),
-            );
+            return Err(format!(
+                "wireproxy is up but the exit-country probe failed after retrying: {} — tunnel not started",
+                probe.detail
+            ));
         }
         // Exit-country verdict at start time (DESIGN.md §2.2 step 3):
         // an *observed* country that differs from the profile's expected
