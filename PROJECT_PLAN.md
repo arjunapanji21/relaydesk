@@ -256,3 +256,25 @@ docs/                  PRD, DESIGN, DATABASE, FLOWCHART, guides (v1.3.0)
 - Verifikasi: cargo test relay-core lolos, npm build desktop lolos, cargo
   check src-tauri bersih. Tunnel live tetap perlu retest Mac Arjuna dengan
   .conf-nya.
+
+## 2026-12-21 — Fix tunnel start: race hapus config ephemeral
+- Gejala live Mac Arjuna: profil US-FREE-113 tersimpan, Start -> "wireproxy
+  started but its SOCKS5 port never answered", profil Error.
+- Akar masalah terbukti reproduksi lokal dgn binary terbundel + config
+  sintetis bentuk Proton: `spawn_wireproxy` menghapus file config ephemeral
+  seketika setelah `spawn()` kembali, sebelum wireproxy membacanya; proses
+  exit `open <conf>: no such file or directory`, port tidak pernah bind.
+  Format config sendiri valid (`-n` Config OK) dan SOCKS5 bind walau peer
+  tidak terjangkau.
+- Fix: config dipertahankan sampai SOCKS5 menjawab / startup gagal
+  (`SpawnedWireproxy::wait_ready`, hapus config di semua outcome; hapus
+  setelah bind terverifikasi aman), deteksi child exit dini, stderr wireproxy
+  ditangkap bounded 20 baris + redaksi token kunci >=40 char dan ditampilkan
+  di error Start. Fail-closed tetap.
+- Tes baru: config bentuk Proton utuh + [Socks5] sekali, redaksi log,
+  wait_ready early-exit menampilkan stderr + config terhapus.
+- Verifikasi: cargo test relay-core 119 passed, npm build desktop lolos,
+  cargo check src-tauri bersih. Retest Mac: Start profil US-FREE-113, exit
+  US terverifikasi, worker US Tunnel prompt tes. Catatan: probe exit-country
+  masih HTTP polos; bila ipinfo redirect, country unknown dan geo guard
+  memblokir worker require-US (fail-closed) — tahap berikutnya bila muncul.
