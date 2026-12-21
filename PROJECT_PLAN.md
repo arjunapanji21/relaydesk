@@ -278,3 +278,27 @@ docs/                  PRD, DESIGN, DATABASE, FLOWCHART, guides (v1.3.0)
   US terverifikasi, worker US Tunnel prompt tes. Catatan: probe exit-country
   masih HTTP polos; bila ipinfo redirect, country unknown dan geo guard
   memblokir worker require-US (fail-closed) — tahap berikutnya bila muncul.
+
+## 2026-12-22 — Exit-country probe retry + multi-endpoint
+
+- Mac build #170: wireproxy started, single-shot ipinfo probe failed
+  ("could not reach ipinfo.io"). Root-cause candidates proven/tested:
+  SOCKS port answering != WireGuard handshake complete; probe was
+  single-shot 5s racing handshake retransmits + in-tunnel DNS.
+- Live test on the dev VM with Arjuna's Proton conf (authorized,
+  secret never printed/copied): SOCKS up in 0.4s, all tunnel probes
+  timed out, wireproxy log shows handshake initiation blocked by the
+  VM sandbox itself (`sendmmsg: operation not permitted`) — VM UDP
+  egress limit, not a conf/app verdict. Derived conf + log deleted.
+- Plain-HTTP endpoint check (direct): ipinfo.io/country,
+  ip-api.com/line/?fields=countryCode, ifconfig.co/country-iso all
+  answer bare code on port 80; ipinfo also observed HTTP 429
+  rate-limit JSON; api.country.is redirects to HTTPS (excluded).
+- Fix: probe retries across the 3 endpoints for 20s, remote DNS via
+  SOCKS5 domain CONNECT (already), ExitProbe.detail distinguishes
+  handshake/no-route timeout vs HTTP-without-country; tunnel_host
+  error surfaces detail. Fail-closed geo guard unchanged.
+- Verify: cargo test relay-core 120 passed (1 new retry test; one
+  parallel ephemeral-conf filename flake on first run, green rerun),
+  npm build desktop pass, cargo check src-tauri clean. Mac retest
+  decides live US exit.
