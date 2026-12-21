@@ -127,9 +127,9 @@ pub use secret_store::{
     SecretError, UnavailableKeychain,
 };
 pub use sidecar::{
-    materialize_ephemeral_conf, probe_exit_country, probe_socks5, resolve_wireproxy_binary,
-    socks5_connect, spawn_wireproxy, wait_for_socks5, ExitProbe, WireproxyBinary, WireproxySource,
-    SIDECAR_START_TIMEOUT,
+    materialize_ephemeral_conf, probe_exit_country, probe_socks5, redact_log_line,
+    resolve_wireproxy_binary, socks5_connect, spawn_wireproxy, wait_for_socks5, ExitProbe,
+    SpawnedWireproxy, WireproxyBinary, WireproxySource, SIDECAR_START_TIMEOUT,
 };
 pub use smart_proxy::{bind_smart_proxy, parse_connect_request, serve_smart_proxy, SmartProxyState};
 pub use tunnel::{

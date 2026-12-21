@@ -156,28 +156,159 @@ pub fn materialize_ephemeral_conf(
     Ok(path)
 }
 
-/// Spawn the `wireproxy` sidecar with an ephemeral config file, then
-/// delete the file immediately (DESIGN.md §2.2 step 2). The child is
-/// returned to the caller, which owns its lifecycle and must kill it on
-/// stop. Stdout/stderr are silenced — the sidecar's logs are not
-/// RelayDesk's to keep, and they could contain the egress IP.
+/// A spawned `wireproxy` sidecar plus the ephemeral config it is
+/// still reading and a bounded tail of its stderr.
+///
+/// The config file must stay on disk until the SOCKS5 port answers:
+/// deleting it right after `spawn()` races the child's startup — the
+/// process then exits with `open <conf>: no such file or directory`
+/// and the port never binds (observed live 2026-12-21, reproduced
+/// locally with the bundled binary). Call `delete_conf` once the port
+/// answers or startup has failed; wireproxy parses the config once at
+/// startup and never re-reads it.
+pub struct SpawnedWireproxy {
+    pub child: Child,
+    conf_path: PathBuf,
+    stderr_tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+}
+
+impl SpawnedWireproxy {
+    /// Delete the ephemeral plaintext config (idempotent).
+    pub fn delete_conf(&self) {
+        let _ = std::fs::remove_file(&self.conf_path);
+    }
+
+    /// Last stderr lines from the sidecar, key material redacted.
+    /// Empty when the sidecar said nothing.
+    pub fn stderr_tail(&self) -> String {
+        // Give the drain thread a moment to deliver final lines after
+        // an early exit.
+        std::thread::sleep(Duration::from_millis(150));
+        match self.stderr_tail.lock() {
+            Ok(lines) => lines.iter().cloned().collect::<Vec<_>>().join("\n"),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Wait until the SOCKS5 port answers, the child exits, or the
+    /// timeout elapses. Deletes the ephemeral config in every outcome
+    /// (by then wireproxy has either parsed it or died trying).
+    pub fn wait_ready(&mut self, socks_addr: &str, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if probe_socks5(socks_addr) {
+                self.delete_conf();
+                return Ok(());
+            }
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.delete_conf();
+                    let tail = self.stderr_tail();
+                    return Err(if tail.is_empty() {
+                        format!("wireproxy exited during startup ({status})")
+                    } else {
+                        format!("wireproxy exited during startup ({status}): {tail}")
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.delete_conf();
+                    return Err(format!("could not monitor wireproxy: {e}"));
+                }
+            }
+            if Instant::now() >= deadline {
+                self.delete_conf();
+                let tail = self.stderr_tail();
+                return Err(if tail.is_empty() {
+                    "wireproxy started but its SOCKS5 port never answered".to_string()
+                } else {
+                    format!(
+                        "wireproxy started but its SOCKS5 port never answered: {tail}"
+                    )
+                });
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Redact key material from a wireproxy log line: any long base64-ish
+/// token (WireGuard keys are 44 chars) becomes `[redacted]`.
+pub fn redact_log_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String| {
+        if token.len() >= 40
+            && token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=')
+        {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(token);
+        }
+        token.clear();
+    };
+    for c in line.chars() {
+        if c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' {
+            token.push(c);
+        } else {
+            flush(&mut token, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut token, &mut out);
+    out
+}
+
+/// Spawn the `wireproxy` sidecar with an ephemeral config file.
+/// Stderr is captured into a bounded, redacted tail so startup
+/// failures are diagnosable in the UI instead of a bare timeout;
+/// stdout stays silenced. The caller owns the child lifecycle and
+/// must call `wait_ready` (which deletes the config) before use.
 pub fn spawn_wireproxy(
     binary: &PathBuf,
     config_text: &str,
     socks_port: u16,
-) -> std::io::Result<Child> {
+) -> std::io::Result<SpawnedWireproxy> {
     let conf_path = materialize_ephemeral_conf(config_text, socks_port)?;
-    let result = Command::new(binary)
+    let spawned = Command::new(binary)
         .arg("-c")
         .arg(&conf_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn();
-    // The config is deleted whether the spawn worked or not: the
-    // plaintext must not linger in /tmp.
-    let _ = std::fs::remove_file(&conf_path);
-    result
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = std::fs::remove_file(&conf_path);
+            return Err(e);
+        }
+    };
+    let tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail = tail.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let reader = std::io::BufReader::new(stderr);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if let Ok(mut lines) = tail.lock() {
+                    lines.push_back(redact_log_line(&line));
+                    while lines.len() > 20 {
+                        lines.pop_front();
+                    }
+                }
+            }
+        });
+    }
+    Ok(SpawnedWireproxy {
+        child,
+        conf_path,
+        stderr_tail: tail,
+    })
 }
 
 /// SOCKS5 greeting + method selection (RFC 1928). No-auth only —
@@ -499,6 +630,61 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn ephemeral_conf_preserves_proton_shape_and_appends_socks_once() {
+        // Synthetic Proton-shaped config (fake keys): DNS, /32
+        // address, dual-stack AllowedIPs, keepalive must survive
+        // verbatim; only the [Socks5] section is appended.
+        let conf = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = us-free.example:51820\nPersistentKeepalive = 25\n";
+        let path = materialize_ephemeral_conf(conf, 25344).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.starts_with(conf.trim_end()));
+        assert_eq!(content.matches("[Socks5]").count(), 1);
+        assert!(content.contains("BindAddress = 127.0.0.1:25344"));
+        assert!(content.contains("DNS = 10.2.0.1"));
+        assert!(content.contains("AllowedIPs = 0.0.0.0/0, ::/0"));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn redact_log_line_hides_key_tokens_only() {
+        let key = "A".repeat(43) + "=";
+        let line = format!("peer key {key} endpoint 203.0.113.10:51820 failed");
+        let redacted = redact_log_line(&line);
+        assert!(!redacted.contains(&key));
+        assert!(redacted.contains("[redacted]"));
+        assert!(redacted.contains("203.0.113.10:51820"));
+        assert_eq!(redact_log_line("open /tmp/x.conf: no such file"), "open /tmp/x.conf: no such file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_ready_surfaces_stderr_and_deletes_conf_on_early_exit() {
+        // Fake sidecar: complains on stderr and exits, like wireproxy
+        // did when its config vanished before the startup read.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-wireproxy");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho \"open $2: no such file or directory\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut spawned =
+            spawn_wireproxy(&script, "[Interface]\nPrivateKey = AAAA\n", 25344).unwrap();
+        let conf_path = spawned.conf_path.clone();
+        assert!(conf_path.exists(), "conf must survive until wait_ready");
+        let err = spawned
+            .wait_ready("127.0.0.1:25344", Duration::from_secs(5))
+            .unwrap_err();
+        assert!(err.contains("exited during startup"), "got: {err}");
+        assert!(err.contains("no such file or directory"), "got: {err}");
+        assert!(!conf_path.exists(), "conf deleted after startup failure");
     }
 
     #[test]
