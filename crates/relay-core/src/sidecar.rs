@@ -415,55 +415,131 @@ pub struct ExitProbe {
     pub exit_ip: Option<String>,
     /// The two-letter exit country, if it could be read.
     pub country: Option<String>,
-    /// Whether the tunnel could reach the probe service at all.
+    /// Whether any probe endpoint answered HTTP through the tunnel.
     pub reachable: bool,
+    /// Human-readable last failure class (handshake/no-route timeout
+    /// vs HTTP answered without a country), for the UI error. Never
+    /// contains secret material.
+    pub detail: String,
 }
 
-/// Probe the tunnel exit by fetching `ipinfo.io/country` through the
-/// SOCKS5 endpoint (DESIGN.md §2.2 step 3).
+/// Plain-HTTP country endpoints, verified 2026-12-22 to answer a bare
+/// two-letter code over HTTP port 80 (no redirect): ipinfo.io,
+/// ip-api.com, ifconfig.co. `api.country.is` redirects to HTTPS and is
+/// deliberately not used. Multiple endpoints matter because ipinfo
+/// rate-limits (HTTP 429 JSON body, observed live) — one endpoint's
+/// failure must not fail the tunnel start.
+const COUNTRY_ENDPOINTS: [(&str, &str); 3] = [
+    ("ipinfo.io", "/country"),
+    ("ip-api.com", "/line/?fields=countryCode"),
+    ("ifconfig.co", "/country-iso"),
+];
+
+/// Total budget for exit-country probing at tunnel start. The SOCKS5
+/// port answering only proves wireproxy is listening; the WireGuard
+/// handshake (UDP, retransmitted roughly every 5s) plus DNS through
+/// the tunnel can take several seconds more, so a single-shot probe
+/// races the handshake and reports a healthy tunnel as unreachable
+/// (observed live on macOS 2026-12-22). Retry across endpoints for
+/// this long before declaring the tunnel unreachable.
+pub const EXIT_PROBE_BUDGET: Duration = Duration::from_secs(20);
+
+/// Probe the tunnel exit country through the SOCKS5 endpoint
+/// (DESIGN.md §2.2 step 3), retrying across plain-HTTP endpoints
+/// until `EXIT_PROBE_BUDGET` elapses. The target hostname is sent in
+/// the SOCKS5 CONNECT (address type domain), so DNS resolves inside
+/// the tunnel, never locally.
 ///
-/// Honest transport limitation: this build has no TLS stack (no `rustls`
-/// in the offline cargo cache), so the probe speaks plain HTTP on port
-/// 80. If the probe service redirects to HTTPS — or the body is not a
-/// bare country code — `country` comes back `None` and the geo guard
-/// treats that as *unknown* and blocks geo-locked dispatch (fail-closed).
-/// Adding a TLS stack is a recorded follow-up; it must not be faked by
-/// assuming the country from a redirect.
+/// Honest transport limitation: this build has no TLS stack (no
+/// `rustls` in the offline cargo cache), so the probe speaks plain
+/// HTTP on port 80 to endpoints verified to answer that way. If every
+/// endpoint answers without a bare country code, `country` is `None`
+/// and the geo guard treats that as *unknown* and blocks geo-locked
+/// dispatch (fail-closed) — the country is never assumed.
 pub fn probe_exit_country(socks_addr: &str) -> ExitProbe {
-    let mut stream = match socks5_connect(socks_addr, "ipinfo.io", 80) {
-        Ok(s) => s,
-        Err(_) => {
+    probe_exit_country_budget(socks_addr, EXIT_PROBE_BUDGET)
+}
+
+fn probe_exit_country_budget(socks_addr: &str, budget: Duration) -> ExitProbe {
+    let deadline = Instant::now() + budget;
+    let mut reachable = false;
+    let mut detail = "no probe attempt ran".to_string();
+    loop {
+        for (host, path) in COUNTRY_ENDPOINTS {
+            match probe_country_endpoint(socks_addr, host, path) {
+                Ok(Some(country)) => {
+                    return ExitProbe {
+                        exit_ip: None,
+                        country: Some(country.clone()),
+                        reachable: true,
+                        detail: format!("{host} answered {country}"),
+                    };
+                }
+                Ok(None) => {
+                    reachable = true;
+                    detail = format!(
+                        "{host} answered HTTP but without a country code (rate limit or redirect)"
+                    );
+                }
+                Err(e) => {
+                    detail = format!(
+                        "could not reach {host} through the tunnel ({e});                          WireGuard handshake may not be completing (UDP blocked?)"
+                    );
+                }
+            }
+            if Instant::now() >= deadline {
+                return ExitProbe {
+                    exit_ip: None,
+                    country: None,
+                    reachable,
+                    detail,
+                };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+        if Instant::now() >= deadline {
             return ExitProbe {
                 exit_ip: None,
                 country: None,
-                reachable: false,
+                reachable,
+                detail,
             };
         }
-    };
-    let request = b"GET /country HTTP/1.0\r\nHost: ipinfo.io\r\nAccept: text/plain\r\n\r\n";
-    if stream.write_all(request).is_err() {
-        return ExitProbe {
-            exit_ip: None,
-            country: None,
-            reachable: false,
-        };
     }
+}
+
+/// One probe attempt: SOCKS5 CONNECT (remote DNS) + plain HTTP GET.
+/// `Ok(Some(code))` country read, `Ok(None)` HTTP answered without a
+/// bare code, `Err` transport failure (handshake/no-route/timeout).
+fn probe_country_endpoint(
+    socks_addr: &str,
+    host: &str,
+    path: &str,
+) -> std::io::Result<Option<String>> {
+    let mut stream = socks5_connect(socks_addr, host, 80)?;
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: text/plain\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if buf.is_empty() => return Err(e),
             Err(_) => break,
         }
     }
+    if buf.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "empty HTTP response",
+        ));
+    }
     let text = String::from_utf8_lossy(&buf);
     let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
-    ExitProbe {
-        exit_ip: None,
-        country: crate::tunnel::parse_country_response(body),
-        reachable: true,
-    }
+    Ok(crate::tunnel::parse_country_response(body))
 }
 
 /// Resolve a hostname to its first IP, for the exit-IP readout. Pure
@@ -698,7 +774,7 @@ mod tests {
     #[test]
     fn socks5_connect_and_country_probe_read_a_canned_country() {
         let (addr, handle) = fake_socks5_server("US\n");
-        let probe = probe_exit_country(&addr);
+        let probe = probe_exit_country_budget(&addr, Duration::ZERO);
         assert!(probe.reachable);
         assert_eq!(probe.country.as_deref(), Some("US"));
         handle.join().unwrap();
@@ -707,7 +783,7 @@ mod tests {
     #[test]
     fn country_probe_reports_unknown_on_a_redirect_body() {
         let (addr, handle) = fake_socks5_server("<html>moved</html>");
-        let probe = probe_exit_country(&addr);
+        let probe = probe_exit_country_budget(&addr, Duration::ZERO);
         assert!(probe.reachable);
         assert_eq!(probe.country, None);
         handle.join().unwrap();
@@ -715,8 +791,48 @@ mod tests {
 
     #[test]
     fn country_probe_is_unreachable_when_the_tunnel_is_down() {
-        let probe = probe_exit_country("127.0.0.1:1");
+        let probe = probe_exit_country_budget("127.0.0.1:1", Duration::ZERO);
         assert!(!probe.reachable);
         assert_eq!(probe.country, None);
+    }
+    #[test]
+    fn country_probe_retries_until_handshake_would_complete() {
+        // First CONNECT dies (handshake not done yet), second answers
+        // US: the retry loop must keep trying within its budget.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            // Attempt 1: accept then drop immediately.
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+            // Attempt 2: full fake SOCKS5 + HTTP US.
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut greet = [0u8; 3];
+                if stream.read_exact(&mut greet).is_ok() {
+                    let _ = stream.write_all(&[0x05, 0x00]);
+                    let mut head = [0u8; 4];
+                    if stream.read_exact(&mut head).is_ok() {
+                        let mut l = [0u8; 1];
+                        let _ = stream.read_exact(&mut l);
+                        let mut host = vec![0u8; l[0] as usize];
+                        let _ = stream.read_exact(&mut host);
+                        let mut port = [0u8; 2];
+                        let _ = stream.read_exact(&mut port);
+                        let _ = stream.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+                        let mut req = [0u8; 1024];
+                        let _ = stream.read(&mut req);
+                        let _ = stream.write_all(
+                            b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nUS\n",
+                        );
+                    }
+                }
+            }
+        });
+        let probe = probe_exit_country_budget(&addr, Duration::from_secs(10));
+        assert!(probe.reachable);
+        assert_eq!(probe.country.as_deref(), Some("US"));
+        handle.join().unwrap();
     }
 }
