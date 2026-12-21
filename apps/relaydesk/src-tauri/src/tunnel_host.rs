@@ -29,7 +29,7 @@ use relay_core::{
     check_geo_guard, decrypt_profile_secret, get_tunnel_profile,
     get_tunnel_profile_secret, list_bypass_domains, list_worker_routing, probe_exit_country,
     probe_socks5, resolve_wireproxy_binary, set_tunnel_verified, spawn_wireproxy,
-    update_tunnel_status, wait_for_socks5, GeoVerdict, KillSwitch, SmartProxyState,
+    update_tunnel_status, GeoVerdict, KillSwitch, SmartProxyState,
     FileMasterKeyStore, TunnelProfile, WireproxyBinary, WireproxySource, SIDECAR_START_TIMEOUT,
 };
 use relay_core::now_ms;
@@ -244,21 +244,24 @@ impl TunnelRuntime {
             .map_err(|_| "Stored tunnel secret is not valid text — re-add the secret first".to_string())?;
         let _ = update_tunnel_status(conn, profile_id, "connecting");
         let socks_addr = format!("127.0.0.1:{socks_port}");
-        let mut child = match spawn_wireproxy(&binary, &config_text, socks_port) {
-            Ok(child) => child,
+        let mut spawned = match spawn_wireproxy(&binary, &config_text, socks_port) {
+            Ok(spawned) => spawned,
             Err(e) => {
                 let _ = update_tunnel_status(conn, profile_id, "error");
                 return Err(format!("Failed to start wireproxy: {e}"));
             }
         };
-        if !wait_for_socks5(&socks_addr, SIDECAR_START_TIMEOUT) {
-            let _ = child.kill();
+        // wait_ready keeps the ephemeral config on disk until the
+        // SOCKS5 port answers (deleting it right after spawn raced
+        // wireproxy's startup read — live bug 2026-12-21), deletes it
+        // in every outcome, and surfaces wireproxy's own stderr
+        // (redacted) so the failure is diagnosable.
+        if let Err(detail) = spawned.wait_ready(&socks_addr, SIDECAR_START_TIMEOUT) {
+            let _ = spawned.child.kill();
             let _ = update_tunnel_status(conn, profile_id, "error");
-            return Err(
-                "wireproxy started but its SOCKS5 port never answered — tunnel not started"
-                    .to_string(),
-            );
+            return Err(format!("{detail} — tunnel not started"));
         }
+        let mut child = spawned.child;
         let probe = probe_exit_country(&socks_addr);
         if !probe.reachable {
             let _ = child.kill();
