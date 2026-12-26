@@ -32,6 +32,7 @@ export interface Worker {
   id: string;
   alias: string;
   display_name: string;
+  display_name_source?: string;
   driver_id: string;
   partition_dir: string;
   network_mode: string;
@@ -132,6 +133,8 @@ export interface TunnelStatus {
   session: TunnelSession | null;
   smart_port: number | null;
   smart_proxy_up: boolean;
+  auto_connect: boolean;
+  auto_connect_error: string | null;
 }
 
 export interface WorkerRouting {
