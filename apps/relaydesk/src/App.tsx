@@ -679,7 +679,7 @@ export default function App() {
                           <span className="flex items-center justify-between gap-2">
                             <span className="truncate font-mono text-[12.5px] font-semibold">@{w.alias}</span>
                             <span className="shrink-0 truncate text-[12px] text-text-secondary">
-                              {driverName(w.driver_id)} · {w.display_name}
+                              {driverName(w.driver_id)} · {w.display_name || w.alias}
                             </span>
                           </span>
                           <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
@@ -726,7 +726,7 @@ export default function App() {
                     placeholder="alias, e.g. claude_1" aria-label="Account alias"
                     className="w-full rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 text-[13px] outline-none" />
                   <input type="text" value={addName} onChange={(e) => setAddName(e.target.value)}
-                    placeholder="Display name" aria-label="Display name"
+                    placeholder="Display name (opsional — otomatis dari akun setelah masuk)" aria-label="Display name"
                     className="w-full rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 text-[13px] outline-none" />
                   <select value={addDriver} onChange={(e) => setAddDriver(e.target.value)} aria-label="Site driver"
                     className="w-full rounded-lg border border-border-subtle bg-elevated px-2 py-1.5 text-[13px] outline-none">
@@ -757,6 +757,9 @@ export default function App() {
                   </button>
                   <p className="text-[12px] leading-relaxed text-text-secondary">
                     Setelah ditambah, buka account view untuk masuk dengan akun provider Anda sendiri.
+                    Display name kosong akan terisi otomatis dari nama agent di akun setelah masuk.
+                    Sesi tiap akun terisolasi; akun lama dari sebelum perbaikan isolasi perlu masuk
+                    ulang satu kali per akun.
                   </p>
                 </div>
               )}
