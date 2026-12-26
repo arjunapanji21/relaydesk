@@ -114,6 +114,7 @@ pub use db::{
     get_driver_detail, get_setting, get_worker, insert_dispatch_diag, insert_worker,
     list_dispatch_diags, list_messages, list_site_drivers, list_threads,
     list_worker_infos, list_workers, mark_thread_read, open_db, rename_thread,
+    update_worker_display_name_auto,
     search_messages, set_setting, set_worker_health, update_driver_stability,
     update_worker_status,
 };
@@ -142,4 +143,4 @@ pub use tunnel::{
 };
 pub use types::{DispatchDiag, ExtractedUrl, Message, QueueItem, SiteDriver, SiteDriverDetail, Thread, Worker};
 pub use util::{new_id, now_ms};
-pub use worker::{init_script, init_script_direct, init_script_smart, init_script_tunnel, inject_script, login_state_script, login_state_script_manual, observer_script, partition_dir};
+pub use worker::{init_script, init_script_direct, init_script_smart, init_script_tunnel, inject_script, login_state_script, login_state_script_manual, observer_script, partition_dir, profile_identifier};

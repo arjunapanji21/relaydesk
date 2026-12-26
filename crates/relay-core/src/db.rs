@@ -28,6 +28,11 @@ const MIGRATION_004: &str =
 const MIGRATION_005: &str =
     include_str!("../../../migrations/005_reliability.sql");
 
+/// 2026-12-26: `migrations/006_display_name_source.sql` — provenance
+/// of a worker's display name (manual/auto/pending).
+const MIGRATION_006: &str =
+    include_str!("../../../migrations/006_display_name_source.sql");
+
 /// Open (creating if needed) the RelayDesk database with the DATABASE.md
 /// §1.3 pragmas: WAL journal, synchronous NORMAL, foreign keys on.
 pub fn open_db(path: &std::path::Path) -> Result<Connection> {
@@ -72,6 +77,10 @@ pub fn apply_migrations(conn: &Connection) -> Result<()> {
     if version < 5 {
         conn.execute_batch(MIGRATION_005)?;
         conn.execute_batch("PRAGMA user_version = 5")?;
+    }
+    if version < 6 {
+        conn.execute_batch(MIGRATION_006)?;
+        conn.execute_batch("PRAGMA user_version = 6")?;
     }
     Ok(())
 }
@@ -229,7 +238,7 @@ pub fn list_dispatch_diags(conn: &Connection, account_id: &str) -> Result<Vec<Di
 pub fn list_workers(conn: &Connection) -> Result<Vec<Worker>> {
     let mut stmt = conn.prepare(
         "SELECT id, alias, display_name, driver_id, partition_dir, network_mode, status, \
-         is_enabled, last_used_at, health_status, health_detail, health_checked_at FROM ai_accounts ORDER BY alias ASC",
+         is_enabled, last_used_at, health_status, health_detail, health_checked_at, display_name_source FROM ai_accounts ORDER BY alias ASC",
     )?;
     let rows = stmt.query_map([], worker_row)?;
     rows.collect()
@@ -286,7 +295,7 @@ pub fn get_driver_detail(conn: &Connection, driver_id: &str) -> Result<Option<Si
 pub fn get_worker(conn: &Connection, account_id: &str) -> Result<Option<Worker>> {
     let row = conn.query_row(
         "SELECT id, alias, display_name, driver_id, partition_dir, network_mode, status, \
-         is_enabled, last_used_at, health_status, health_detail, health_checked_at FROM ai_accounts WHERE id = ?1",
+         is_enabled, last_used_at, health_status, health_detail, health_checked_at, display_name_source FROM ai_accounts WHERE id = ?1",
         rusqlite::params![account_id],
         worker_row,
     );
@@ -311,6 +320,7 @@ fn worker_row(row: &rusqlite::Row) -> Result<Worker> {
         health_status: row.get::<_, Option<String>>(9)?.unwrap_or_else(|| "unknown".into()),
         health_detail: row.get(10)?,
         health_checked_at: row.get(11)?,
+        display_name_source: row.get::<_, Option<String>>(12)?.unwrap_or_else(|| "manual".into()),
     })
 }
 
@@ -351,12 +361,36 @@ pub fn insert_worker(
 ) -> Result<()> {
     let now = crate::util::now_ms();
     conn.execute(
-        "INSERT INTO ai_accounts (id, alias, display_name, driver_id, partition_dir, \
-         network_mode, status, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'sleeping', ?7, ?7)",
-        rusqlite::params![id, alias, display_name, driver_id, partition_dir, network_mode, now],
+        "INSERT INTO ai_accounts (id, alias, display_name, display_name_source, driver_id, \
+         partition_dir, network_mode, status, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'sleeping', ?8, ?8)",
+        rusqlite::params![id, alias, display_name,
+            if display_name.trim().is_empty() { "pending" } else { "manual" },
+            driver_id, partition_dir, network_mode, now],
     )?;
     Ok(())
+}
+
+/// Record a display name extracted from the signed-in provider page
+/// (2026-12-26). Only `pending`/`auto` names are touched — a name the
+/// user typed (`manual`) is never overwritten. Returns true when the
+/// stored name changed.
+pub fn update_worker_display_name_auto(
+    conn: &Connection,
+    account_id: &str,
+    name: &str,
+) -> Result<bool> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Ok(false);
+    }
+    let changed = conn.execute(
+        "UPDATE ai_accounts SET display_name = ?1, display_name_source = 'auto', \
+         updated_at = ?2 WHERE id = ?3 AND display_name_source != 'manual' \
+         AND display_name != ?1",
+        rusqlite::params![name, crate::util::now_ms(), account_id],
+    )?;
+    Ok(changed > 0)
 }
 
 /// Change a worker's status. Only the statuses the spec allows
@@ -474,7 +508,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         // 003 gave the builtin Muse driver a send-button selector.
         let submit: Option<String> = conn
             .query_row(
@@ -511,7 +545,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5, "re-running migrations must not re-apply 002-005");
+        assert_eq!(version, 6, "re-running migrations must not re-apply 002-006");
     }
 
     #[test]
@@ -601,5 +635,23 @@ mod tests {
         );
         assert_eq!(list_site_drivers(&conn).unwrap().len(), 6);
         assert!(list_workers(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn auto_display_name_never_overwrites_manual() {
+        let (_dir, conn) = test_db();
+        apply_migrations(&conn).unwrap();
+        insert_worker(&conn, "acc-a", "muse_a", "", "muse", "direct", "partitions/agent_acc-a").unwrap();
+        insert_worker(&conn, "acc-b", "muse_b", "Typed Name", "muse", "direct", "partitions/agent_acc-b").unwrap();
+        assert_eq!(get_worker(&conn, "acc-a").unwrap().unwrap().display_name_source, "pending");
+        assert!(update_worker_display_name_auto(&conn, "acc-a", "Luna").unwrap());
+        let a = get_worker(&conn, "acc-a").unwrap().unwrap();
+        assert_eq!(a.display_name, "Luna");
+        assert_eq!(a.display_name_source, "auto");
+        // Auto names may follow an agent rename; manual names never move.
+        assert!(update_worker_display_name_auto(&conn, "acc-a", "Luna 2").unwrap());
+        assert!(!update_worker_display_name_auto(&conn, "acc-b", "Other").unwrap());
+        assert_eq!(get_worker(&conn, "acc-b").unwrap().unwrap().display_name, "Typed Name");
+        assert!(!update_worker_display_name_auto(&conn, "acc-a", "  ").unwrap());
     }
 }

@@ -24,6 +24,9 @@ pub struct Worker {
     pub id: String,
     pub alias: String,
     pub display_name: String,
+    /// manual | auto | pending (migration 006).
+    #[serde(default)]
+    pub display_name_source: String,
     pub driver_id: String,
     pub partition_dir: String,
     pub network_mode: String,

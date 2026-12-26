@@ -25,6 +25,30 @@ pub fn partition_dir(account_id: &str) -> String {
     format!("partitions/agent_{account_id}")
 }
 
+/// Stable 16-byte webview profile identifier for one isolation seed
+/// (account id, or a browser partition name).
+///
+/// Root cause of the shared-session bug (Arjuna, 2026-12-26): on macOS
+/// `WebviewBuilder::data_directory` does NOT isolate website data —
+/// wry's WKWebView falls back to `WKWebsiteDataStore.defaultDataStore`
+/// unless a data-store/profile identifier is given (macOS 14+), so
+/// every worker shared one cookie store and signing account 2 in
+/// silently switched account 1. Tauri 2.13 `profile_identifier` maps
+/// to `WKWebsiteDataStore(forIdentifier:)` on macOS and a WebView2
+/// named profile on Windows; Linux keeps using `data_directory`.
+/// Derived deterministically (SHA-256 of a namespaced seed, UUID
+/// version-5/variant bits set) so the same account reopens the same
+/// store across restarts, and different accounts never collide.
+pub fn profile_identifier(seed: &str) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("relaydesk-profile-v1:{seed}").as_bytes());
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id[6] = (id[6] & 0x0f) | 0x50; // UUID version 5
+    id[8] = (id[8] & 0x3f) | 0x80; // RFC 4122 variant
+    id
+}
+
 /// Pre-load guard injected before any document script runs.
 /// (DESIGN.md §2.4.) Only runs for tunnel workers in the app; the script
 /// itself is driver-independent.
@@ -548,6 +572,54 @@ pub fn login_state_script_manual(driver: &SiteDriverDetail, account_id: &str, ma
   var loginForm = !!document.querySelector('input[type="password"]');
   var messageCount = 0;
   try {{ messageCount = document.querySelectorAll({message_sel}).length; }} catch (e) {{}}
+  // Display-name extraction (2026-12-26): after sign-in, read the
+  // agent/account name the provider itself shows, so the user does
+  // not type it manually. Heuristics only, honest null when unsure —
+  // generic product words and UI labels are rejected, never invented.
+  var displayName = null;
+  if (signedIn && !loginForm) {{
+    var GENERIC = {{ "muse":1,"muse ai":1,"chatgpt":1,"claude":1,"gemini":1,"perplexity":1,
+      "new chat":1,"chat":1,"settings":1,"profile":1,"account":1,"agent":1,"home":1,
+      "sign in":1,"log in":1,"login":1,"menu":1,"search":1,"history":1,"upgrade":1 }};
+    var clean = function (s) {{
+      if (!s) return null;
+      s = String(s).replace(/\s+/g, " ").trim();
+      if (s.length < 2 || s.length > 40) return null;
+      if (s.indexOf("@") >= 0) return null;
+      if (GENERIC[s.toLowerCase()]) return null;
+      return s;
+    }};
+    var candidates = [];
+    var pushText = function (sel) {{
+      try {{
+        var els = document.querySelectorAll(sel);
+        for (var i = 0; i < els.length && i < 5; i++) {{
+          candidates.push(els[i].getAttribute("aria-label"));
+          candidates.push(els[i].textContent);
+        }}
+      }} catch (e) {{}}
+    }};
+    pushText('[data-testid*="agent-name" i], [data-testid*="profile-name" i], [data-testid*="user-name" i], [class*="agent-name" i], [class*="profile-name" i], [class*="user-name" i]');
+    // aria-labels like "Open profile menu for Luna" / "Luna profile".
+    try {{
+      var labelled = document.querySelectorAll('[aria-label*="profile" i], [aria-label*="account" i], [aria-label*="agent" i]');
+      for (var j = 0; j < labelled.length && j < 20; j++) {{
+        var label = labelled[j].getAttribute("aria-label") || "";
+        var m = label.match(/(?:profile|account|agent)(?: menu)? (?:for|of) (.+)$/i)
+             || label.match(/^(.+?) (?:profile|account|agent)(?: menu)?$/i);
+        if (m) candidates.push(m[1]);
+      }}
+    }} catch (e) {{}}
+    // Document title patterns: "Luna | Muse", "Muse — Luna".
+    try {{
+      var parts = String(document.title || "").split(/[|\u2014\u2013-]/);
+      for (var k = 0; k < parts.length; k++) candidates.push(parts[k]);
+    }} catch (e) {{}}
+    for (var c = 0; c < candidates.length; c++) {{
+      displayName = clean(candidates[c]);
+      if (displayName) break;
+    }}
+  }}
   if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
     window.__TAURI_INTERNALS__.invoke("worker_report_login_state", {{
       payload: {{
@@ -556,6 +628,7 @@ pub fn login_state_script_manual(driver: &SiteDriverDetail, account_id: &str, ma
         login_form: loginForm,
         input_found: signedIn,
         message_count: messageCount,
+        display_name: displayName,
         manual: {manual}
       }}
     }}).catch(function () {{}});
@@ -585,6 +658,21 @@ mod tests {
             stability_ms: 2000,
             is_builtin: true,
         }
+    }
+
+    #[test]
+    fn profile_identifier_is_stable_and_distinct_per_account() {
+        // Same account -> same store across restarts; different
+        // accounts -> different stores (shared-session bug 2026-12-26).
+        assert_eq!(profile_identifier("acc-1"), profile_identifier("acc-1"));
+        assert_ne!(profile_identifier("acc-1"), profile_identifier("acc-2"));
+        assert_ne!(
+            profile_identifier("acc-1"),
+            profile_identifier("browser:partitions/browser_direct")
+        );
+        let id = profile_identifier("acc-1");
+        assert_eq!(id[6] >> 4, 5, "UUID version 5 bits");
+        assert_eq!(id[8] >> 6, 0b10, "RFC 4122 variant bits");
     }
 
     #[test]
@@ -693,5 +781,7 @@ mod tests {
         assert!(s.contains("worker_report_login_state"));
         assert!(s.contains("acc-1"));
         assert!(!s.contains("setInterval"), "one-shot probe; the host polls");
+        assert!(s.contains("display_name: displayName"), "probe reports extracted name");
+        assert!(s.contains("agent-name"), "name heuristics present");
     }
 }
