@@ -302,3 +302,50 @@ docs/                  PRD, DESIGN, DATABASE, FLOWCHART, guides (v1.3.0)
   parallel ephemeral-conf filename flake on first run, green rerun),
   npm build desktop pass, cargo check src-tauri clean. Mac retest
   decides live US exit.
+
+## 2026-12-26 — Session isolation fix + tunnel auto-connect + auto display name
+
+Arjuna report: two Muse workers shared one login session — creating
+@muse_2 showed @muse_1's account, and after logging in as the second
+account, @muse_1 also became the second account (Luna replied to
+@muse_1). Root cause proven from Tauri 2.13 / wry source:
+`WebviewBuilder::data_directory` does not isolate website data on
+macOS — WKWebView falls back to `WKWebsiteDataStore.defaultDataStore`
+unless a profile/data-store identifier is set (macOS 14+). All worker
+(and browser-tab) webviews shared one cookie store.
+
+- Fix: `relay_core::profile_identifier(seed)` — deterministic
+  SHA-256-derived UUIDv5-shaped 16 bytes. Worker webviews use
+  `.profile_identifier(profile_identifier(account_id))`, browser tabs
+  one identifier per network-mode partition. `data_directory` kept
+  for Linux; Windows gets a WebView2 named profile. Migration
+  consequence: sessions in the old shared store do not split or
+  migrate — **each existing account must sign in once more** in its
+  own account view; after that sessions are truly separate. UI copy
+  in Add Account says so.
+- Tunnel auto-connect (Arjuna request): default ON, toggle in Tunnel
+  Manager (`tunnel_auto_connect` setting). At startup a background
+  thread starts the default profile with a stored secret (fallback:
+  first stored-secret profile) on a second WAL connection so the UI
+  never blocks on the exit probe. Kill switch starts disarmed every
+  launch, so auto-connect runs once at startup only; tripping it
+  later never auto-restarts. Failure surfaces in Tunnel status
+  (`auto_connect_error`), fail-closed unchanged, manual Start still
+  works. `start_tunnel` is already idempotent for the same profile.
+- Auto display name: Add Account / onboarding display name is now
+  optional. Migration 006 `display_name_source`
+  (manual/auto/pending); empty = pending. The login probe extracts
+  the agent/account name from the signed-in page (agent/profile-name
+  selectors, aria-label patterns, title patterns; generic product
+  words rejected, honest null when unsure) and fills pending/auto
+  names only — a manually typed name is never overwritten. Workers
+  Pool falls back to alias until extracted.
+
+Verification: cargo test relay-core 122 passed (new: profile
+identifier stable+distinct, auto display name never overwrites
+manual, migration version 6); Playwright relay fixtures 4 passed;
+desktop npm build passed; cargo check src-tauri clean. Live proof
+needs Arjuna's Mac: sign in @muse_1 and @muse_2 separately (once
+each), confirm replies come from the right agent, restart app and
+confirm tunnel auto-connects, add a worker without display name and
+confirm it fills after sign-in.
