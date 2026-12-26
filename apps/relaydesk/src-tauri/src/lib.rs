@@ -40,7 +40,7 @@ use relay_core::{
     reset_tunnel_profiles, resolve_targets, save_custom_selectors, search_messages,
     serve_smart_proxy, set_default_tunnel_profile, set_setting, set_worker_health,
     set_worker_routing, sha256_hex, tab_proxy_url, update_driver_stability,
-    update_worker_status, validate_profile, BrowserTab, BypassDomain, CompletionTracker,
+    update_worker_display_name_auto, update_worker_status, validate_profile, BrowserTab, BypassDomain, CompletionTracker,
     CustomSelectors, DispatchDiag, ElementInfo, Message, Observation, PickerSession,
     PickerStep, QueueItem, SiteDriver, SiteDriverDetail, SmartProxyState, Thread,
     TunnelProfile, Worker, WorkerRouting,
@@ -571,9 +571,11 @@ fn create_account_cmd(
     if alias == "auto" || alias == "all" {
         return Err("@auto and @all are routing directives, not account aliases".to_string());
     }
+    // Display name is optional (2026-12-26): empty means "extract the
+    // agent name from the signed-in page automatically".
     let display_name = display_name.trim().to_string();
-    if display_name.is_empty() || display_name.len() > 64 {
-        return Err("Display name must be 1–64 characters".to_string());
+    if display_name.chars().count() > 64 {
+        return Err("Display name must be at most 64 characters".to_string());
     }
     if network_mode != "direct" && network_mode != "tunnel" {
         return Err("Network mode must be direct or tunnel".to_string());
@@ -749,6 +751,9 @@ struct LoginStatePayload {
     message_count: usize,
     #[serde(default)]
     manual: bool,
+    /// Agent/account name extracted from the signed-in page, if found.
+    #[serde(default)]
+    display_name: Option<String>,
 }
 
 /// Login-state observation from a worker webview's probe script.
@@ -818,6 +823,16 @@ fn worker_report_login_state(
         }
     }
     if payload.signed_in && !payload.login_form {
+        // Auto display name: fill from the page unless the user typed
+        // one manually (never overwritten — see migration 006).
+        if let Some(name) = payload.display_name.as_deref() {
+            let db = lock_db(&state)?;
+            if update_worker_display_name_auto(&db, &payload.account_id, name)
+                .unwrap_or(false)
+            {
+                broadcast_worker_status(&app, &payload.account_id);
+            }
+        }
         // Signed-in page observed: release queued jobs. This also
         // covers a just-spawned background webview whose worker was
         // already `idle` (no status transition) — execution waited
@@ -2105,12 +2120,15 @@ fn change_local_password_cmd(state: State<'_, AppState>, current: String, new_pa
 
 #[tauri::command]
 fn set_app_setting_cmd(state: State<'_, AppState>, key: String, value: String) -> Result<ProfileView, String> {
-    const ALLOWED: [&str; 5] = ["app_lock_enabled", "auto_lock_minutes", "notifications_enabled", "onboarding_done", "theme"];
+    const ALLOWED: [&str; 6] = ["app_lock_enabled", "auto_lock_minutes", "notifications_enabled", "onboarding_done", "theme", "tunnel_auto_connect"];
     if !ALLOWED.contains(&key.as_str()) {
         return Err(format!("Pengaturan tidak dikenal: {key}"));
     }
     let db = lock_db(&state)?;
     set_setting(&db, &key, &value).map_err(|e| e.to_string())?;
+    if key == "tunnel_auto_connect" {
+        state.tunnel.set_auto_connect(value != "0");
+    }
     Ok(profile_view(&db))
 }
 
@@ -2217,6 +2235,12 @@ pub fn run() {
                 "RelayDesk".to_string(),
                 env!("CARGO_PKG_VERSION").to_string(),
             );
+            let tunnel_auto_connect = get_setting(&conn, "tunnel_auto_connect")
+                .ok()
+                .flatten()
+                .map(|v| v != "0")
+                .unwrap_or(true);
+            let db_path_for_auto = path.clone();
             app.manage(AppState {
                 db: Mutex::new(conn),
                 db_path: path.to_string_lossy().into_owned(),
@@ -2253,6 +2277,47 @@ pub fn run() {
                 diag: Mutex::new(HashMap::new()),
                 health_misses: Mutex::new(HashMap::new()),
             });
+            // Tunnel auto-connect (Arjuna, 2026-12-26): default ON.
+            // Background thread so startup never blocks on the exit
+            // probe (up to ~20s); a second WAL connection keeps the
+            // UI's DB lock free. Kill switch starts disarmed every
+            // launch, so auto-connect only ever runs once at startup —
+            // tripping it later never auto-restarts the tunnel.
+            // Fail-closed unchanged: a failed auto-start leaves the
+            // profile in error with the reason in Tunnel status.
+            {
+                let state = app.state::<AppState>();
+                state.tunnel.set_auto_connect(tunnel_auto_connect);
+            }
+            if tunnel_auto_connect {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let Ok(conn) = open_db(&db_path_for_auto) else { return };
+                    let Ok(profiles) = list_tunnel_profiles(&conn) else { return };
+                    let Some(profile) = profiles
+                        .iter()
+                        .find(|p| p.is_default_us && p.secret_state == "stored")
+                        .or_else(|| profiles.iter().find(|p| p.secret_state == "stored"))
+                    else {
+                        return;
+                    };
+                    let state = handle.state::<AppState>();
+                    match state.tunnel.start_tunnel(&conn, &profile.id) {
+                        Ok(session) => {
+                            eprintln!(
+                                "RelayDesk tunnel auto-connect: '{}' up, exit {:?}",
+                                session.profile_name, session.exit_country
+                            );
+                            state.tunnel.set_auto_connect_error(None);
+                            broadcast_all_worker_status(&handle);
+                        }
+                        Err(e) => {
+                            eprintln!("RelayDesk tunnel auto-connect failed: {e}");
+                            state.tunnel.set_auto_connect_error(Some(e));
+                        }
+                    }
+                });
+            }
             // M4: drain inbound `chat.send` frames from paired devices.
             if let Some(rx) = bridge_inbound_rx {
                 let handle = app.handle().clone();

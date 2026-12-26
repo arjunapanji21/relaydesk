@@ -37,7 +37,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use relay_core::{tab_guard_script, tab_partition, tab_proxy_url, BrowserTab};
+use relay_core::{profile_identifier, tab_guard_script, tab_partition, tab_proxy_url, BrowserTab};
 use tauri::webview::{Webview, WebviewBuilder};
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Position, Rect, Size, WebviewUrl};
 
@@ -77,6 +77,13 @@ fn open_tab_webview(
         .join(tab_partition(&tab.network_mode));
     let mut builder = WebviewBuilder::new(label(&tab.id), WebviewUrl::External(url))
         .data_directory(data_dir)
+        // Same macOS isolation fix as worker webviews (2026-12-26):
+        // one profile identifier per network-mode partition, so
+        // Direct/US/Smart tabs never share cookies on WKWebView.
+        .profile_identifier(profile_identifier(&format!(
+            "browser:{}",
+            tab_partition(&tab.network_mode)
+        )))
         .initialization_script(tab_guard_script(&tab.network_mode));
     if let Some(proxy) = proxy_url {
         let proxy: tauri::Url = proxy

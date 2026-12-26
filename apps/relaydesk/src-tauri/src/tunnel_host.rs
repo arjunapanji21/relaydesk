@@ -66,6 +66,10 @@ pub struct TunnelStatusView {
     pub smart_port: Option<u16>,
     /// Whether the Smart proxy is currently accepting connections.
     pub smart_proxy_up: bool,
+    /// Auto-connect the default profile on app startup (default on).
+    pub auto_connect: bool,
+    /// Last auto-connect failure, if any (manual Start still works).
+    pub auto_connect_error: Option<String>,
 }
 
 /// Outcome of the pre-flight guard check for one worker.
@@ -98,6 +102,9 @@ pub struct TunnelRuntime {
     pub smart_state: Arc<Mutex<SmartProxyState>>,
     /// Loopback port the Smart proxy listens on.
     pub smart_port: Option<u16>,
+    /// Auto-connect default profile at startup (setting, default on).
+    pub auto_connect: Mutex<bool>,
+    pub auto_connect_error: Mutex<Option<String>>,
 }
 
 impl TunnelRuntime {
@@ -116,6 +123,20 @@ impl TunnelRuntime {
             secret_store: FileMasterKeyStore::new(master_key_path),
             smart_state,
             smart_port,
+            auto_connect: Mutex::new(true),
+            auto_connect_error: Mutex::new(None),
+        }
+    }
+
+    pub fn set_auto_connect(&self, enabled: bool) {
+        if let Ok(mut v) = self.auto_connect.lock() {
+            *v = enabled;
+        }
+    }
+
+    pub fn set_auto_connect_error(&self, error: Option<String>) {
+        if let Ok(mut v) = self.auto_connect_error.lock() {
+            *v = error;
         }
     }
 
@@ -479,6 +500,12 @@ impl TunnelRuntime {
             },
             smart_port: self.smart_port,
             smart_proxy_up: self.smart_port.is_some(),
+            auto_connect: self.auto_connect.lock().map(|v| *v).unwrap_or(true),
+            auto_connect_error: self
+                .auto_connect_error
+                .lock()
+                .ok()
+                .and_then(|v| v.clone()),
         })
     }
 }

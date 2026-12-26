@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use relay_core::{init_script_direct, init_script_tunnel, inject_script, login_state_script, login_state_script_manual, observer_script, partition_dir, picker_overlay_script, picker_remove_script, PickerStep, SiteDriverDetail};
+use relay_core::{init_script_direct, init_script_tunnel, inject_script, login_state_script, login_state_script_manual, observer_script, partition_dir, picker_overlay_script, picker_remove_script, profile_identifier, PickerStep, SiteDriverDetail};
 use tauri::webview::{Webview, WebviewBuilder};
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Position, Rect, Size, WebviewUrl};
 
@@ -104,6 +104,14 @@ pub fn open_account_view(
         WebviewUrl::External(url),
     )
     .data_directory(data_dir)
+    // True per-account isolation (2026-12-26): data_directory alone is
+    // ignored by WKWebView on macOS — every worker shared the default
+    // WKWebsiteDataStore, so signing account 2 in switched account 1.
+    // profile_identifier gives each account its own data store
+    // (macOS 14+) / WebView2 profile (Windows); Linux uses the
+    // data_directory above. Consequence: sessions stored in the old
+    // shared store do not migrate — each account signs in once more.
+    .profile_identifier(profile_identifier(&worker.id))
     .initialization_script(guard_script);
     if let Some(proxy) = proxy_url {
         let proxy: tauri::Url = proxy
