@@ -39,6 +39,7 @@ import {
   recheckTunnelEnvironment,
   removeBypassDomain,
   resetKillSwitch,
+  setAppSetting,
   setDefaultTunnelProfile,
   setWorkerRouting,
   startTunnel,
@@ -343,6 +344,22 @@ export default function TunnelView() {
             <p className="mt-3 text-[13px] text-text-secondary">
               wireproxy terbundel di aplikasi — tidak perlu install apa pun.
             </p>
+            <label className="mt-3 flex items-start gap-2 text-[13px] text-text-secondary">
+              <input type="checkbox" className="mt-0.5"
+                checked={status?.auto_connect ?? true}
+                onChange={(e) => runAction("auto-connect", async () => {
+                  await setAppSetting("tunnel_auto_connect", e.target.checked ? "1" : "0");
+                })} />
+              <span>
+                <span className="font-medium text-text-primary">Auto-connect saat aplikasi dibuka</span>
+                {" "}— profil default dengan secret tersimpan dimulai otomatis di latar belakang.
+                {status?.auto_connect_error && (
+                  <span className="mt-1 block text-status-rose">
+                    Auto-connect terakhir gagal: {status.auto_connect_error}
+                  </span>
+                )}
+              </span>
+            </label>
             <ol className="mt-3 list-decimal space-y-3 pl-5 text-[13px] leading-relaxed text-text-secondary">
               <li>
                 <span className="font-medium text-text-primary">Ambil file .conf dari Proton VPN Free.</span>{" "}
@@ -362,7 +379,7 @@ export default function TunnelView() {
               </li>
               <li>
                 <span className="font-medium text-text-primary">Start dan verifikasi exit US.</span>{" "}
-                Klik Start pada profil dan tunggu checklist negara exit terverifikasi US. Bila exit teramati
+                Dengan auto-connect aktif (default), profil default mulai sendiri saat aplikasi dibuka; atau klik Start pada profil. Tunggu checklist negara exit terverifikasi US. Bila exit teramati
                 bukan US, tunnel dihentikan (fail-closed) — periksa server pada .conf Anda.
               </li>
               <li>

@@ -126,7 +126,7 @@ export function Onboarding({ drivers, hasWorkers, onFinish, onPairing }: {
       setBusy(true);
       try {
         const w = await createAccount({
-          alias, displayName: displayName || alias, driverId,
+          alias, displayName, driverId,
           networkMode: network === "tunnel" ? "tunnel" : "direct",
           tunnelProfileId: null,
         });

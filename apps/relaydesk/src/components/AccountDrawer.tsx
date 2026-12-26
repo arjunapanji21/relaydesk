@@ -262,7 +262,7 @@ export default function AccountDrawer({ worker, drivers, queue, onClose, onChang
       <header className="flex items-center justify-between border-b border-border-subtle px-4 py-3">
         <div>
           <h2 className="font-mono text-[14px] font-semibold">@{worker.alias}</h2>
-          <p className="text-[13px] text-text-secondary">{worker.display_name}</p>
+          <p className="text-[13px] text-text-secondary">{worker.display_name || `${worker.alias} (nama otomatis setelah masuk)`}</p>
         </div>
         <button
           type="button"
